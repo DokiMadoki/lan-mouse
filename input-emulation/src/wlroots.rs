@@ -100,6 +100,7 @@ impl State {
         // TODO: use server side keymap
         if let Some((format, fd, size)) = self.keymap.as_ref() {
             keyboard.keymap(*format, fd.as_fd(), *size);
+            keyboard.modifiers(0, 0, XMods::Mod2Mask.bits(), 0);
         } else {
             panic!("no keymap");
         }
@@ -107,7 +108,7 @@ impl State {
         let vinput = VirtualInput {
             pointer,
             keyboard,
-            modifiers: Arc::new(Mutex::new(XMods::empty())),
+            modifiers: Arc::new(Mutex::new(XMods::Mod2Mask)),
         };
 
         self.input_for_client.insert(client, vinput);
@@ -352,10 +353,12 @@ impl XMods {
                 return false;
             }
             match state {
-                1 => self.insert(pressed_mask),
+                1 => {
+                    self.insert(pressed_mask);
+                    self.toggle(locked_mask);
+                }
                 _ => {
                     self.remove(pressed_mask);
-                    self.toggle(locked_mask);
                 }
             }
             true

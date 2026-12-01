@@ -436,21 +436,29 @@ fn update_clients(request: ClientUpdate) {
 
 fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {
     let kybrdllhookstruct: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    let mut scan_code = kybrdllhookstruct.scanCode;
-    log::trace!("scan_code: {scan_code}");
-    if kybrdllhookstruct.flags.contains(LLKHF_EXTENDED) {
-        scan_code |= 0xE000;
-    }
-    let Ok(win_scan_code) = scancode::Windows::try_from(scan_code) else {
-        log::warn!("failed to translate to windows scancode: {scan_code}");
-        return None;
+    let linux_scan_code = match kybrdllhookstruct.vkCode {
+        0x90 => Linux::KeyNumlock,
+        0x14 => Linux::KeyCapsLock,
+        0x91 => Linux::KeyScrollLock,
+        _ => {
+            let mut scan_code = kybrdllhookstruct.scanCode;
+            log::trace!("scan_code: {scan_code}");
+            if kybrdllhookstruct.flags.contains(LLKHF_EXTENDED) {
+                scan_code |= 0xE000;
+            }
+            let Ok(win_scan_code) = scancode::Windows::try_from(scan_code) else {
+                log::warn!("failed to translate to windows scancode: {scan_code}");
+                return None;
+            };
+            log::trace!("windows_scan: {win_scan_code:?}");
+            let Ok(linux_scan_code): Result<Linux, ()> = win_scan_code.try_into() else {
+                log::warn!("failed to translate into linux scancode: {win_scan_code:?}");
+                return None;
+            };
+            linux_scan_code
+        }
     };
-    log::trace!("windows_scan: {win_scan_code:?}");
-    let Ok(linux_scan_code): Result<Linux, ()> = win_scan_code.try_into() else {
-        log::warn!("failed to translate into linux scancode: {win_scan_code:?}");
-        return None;
-    };
-    log::trace!("windows_scan: {linux_scan_code:?}");
+    log::trace!("linux_scan: {linux_scan_code:?}");
     let scan_code = linux_scan_code as u32;
     match wparam {
         WPARAM(p) if p == WM_KEYDOWN as usize => Some(KeyboardEvent::Key {
