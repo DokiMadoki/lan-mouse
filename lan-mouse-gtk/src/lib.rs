@@ -9,6 +9,8 @@ mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
 mod window;
+#[cfg(windows)]
+mod windows_icon;
 
 use std::{env, process, str, sync::OnceLock};
 
@@ -246,6 +248,8 @@ fn build_ui(app: &Application) {
     });
 
     let window = Window::new(app, frontend_tx);
+    #[cfg(windows)]
+    windows_icon::setup(&window);
     #[cfg(target_os = "macos")]
     {
         window.connect_close_request(|window| {

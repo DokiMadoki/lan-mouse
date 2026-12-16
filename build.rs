@@ -58,4 +58,13 @@ fn main() {
     if x11_emulation {
         println!("cargo::rustc-cfg=x11_emulation");
     }
+
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo::rerun-if-changed=assets/lan-mouse.ico");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon_with_id("assets/lan-mouse.ico", "1");
+        res.compile()
+            .expect("failed to compile Windows icon resource");
+    }
 }

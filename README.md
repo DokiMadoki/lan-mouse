@@ -26,7 +26,7 @@ Focus lies on performance, ease of use and a maintainable implementation that ca
 
 ## Encryption
 
-Lan Mouse encrypts all network traffic using the DTLS implementation provided by [WebRTC.rs](https://github.com/webrtc-rs/webrtc).
+Lan Mouse encrypts all network traffic using the DTLS implementation provided by [WebRTC.rs](https://github.com/webrtc-rs/webrtc) (UDP for input events) and mutual TLS via `rustls` (TCP on the same port for clipboard transfer, reusing `lan-mouse.pem` and `authorized_fingerprints`).
 There are currently no mitigations in place for timing side-channel attacks.
 
 ## OS Support
@@ -439,7 +439,7 @@ Where `left` can be either `left`, `right`, `top` or `bottom`.
 - [ ] X11 Input Capture
 - [ ] Latency measurement and visualization
 - [ ] Bandwidth usage measurement and visualization
-- [ ] Clipboard support
+- [x] Clipboard support (plain UTF-8 text over mTLS TCP on port 4242, enabled by default; set `clipboard = false` in `config.toml` to disable)
 
 
 ## Detailed OS Support

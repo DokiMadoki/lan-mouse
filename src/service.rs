@@ -1,6 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
+    clipboard::ClipboardService,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
@@ -44,6 +45,8 @@ pub struct Service {
     emulation: Emulation,
     /// dns resolver
     resolver: DnsResolver,
+    /// mTLS TCP clipboard sync service
+    clipboard: ClipboardService,
     /// frontend listener
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
@@ -105,6 +108,15 @@ impl Service {
         // create dns resolver
         let resolver = DnsResolver::new()?;
 
+        // create clipboard sync service
+        let clipboard = ClipboardService::new(
+            config.clipboard(),
+            config.port(),
+            cert.clone(),
+            authorized_keys.clone(),
+            client_manager.clone(),
+        );
+
         let port = config.port();
         let service = Self {
             config,
@@ -112,6 +124,7 @@ impl Service {
             emulation,
             frontend_listener,
             resolver,
+            clipboard,
             authorized_keys,
             public_key_fingerprint,
             client_manager,
@@ -159,6 +172,8 @@ impl Service {
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        log::debug!("terminating clipboard service ...");
+        self.clipboard.terminate().await;
 
         Ok(())
     }
@@ -303,6 +318,7 @@ impl Service {
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
                     self.port = port;
+                    self.clipboard.change_port(port);
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
                 }
                 Err(e) => self
@@ -353,10 +369,13 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                self.clipboard
+                    .sync_client(self.client_manager.active_addr(handle));
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
+                self.clipboard.sync_now();
                 self.spawn_hook_command(handle, HookKind::Leave);
             }
         }

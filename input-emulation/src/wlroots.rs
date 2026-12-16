@@ -39,6 +39,8 @@ struct State {
     keymap: Option<(u32, OwnedFd, u32)>,
     /// shared by all clients, so the keymap fd is sent once instead of once per client
     keyboard: Option<Vk>,
+    /// shared modifier state matching the shared virtual keyboard (NumLock defaults on)
+    modifiers: Arc<Mutex<XMods>>,
     input_for_client: HashMap<EmulationHandle, VirtualInput>,
     seat: wl_seat::WlSeat,
     qh: QueueHandle<Self>,
@@ -77,6 +79,7 @@ impl WlrootsEmulation {
             state: State {
                 keymap: None,
                 keyboard: None,
+                modifiers: Arc::new(Mutex::new(XMods::Mod2Mask)),
                 input_for_client,
                 seat,
                 vpm,
@@ -108,16 +111,21 @@ impl State {
                     panic!("no keymap");
                 };
                 keyboard.keymap(*format, fd.as_fd(), *size);
-                keyboard.modifiers(0, 0, XMods::Mod2Mask.bits(), 0);
                 self.keyboard = Some(keyboard.clone());
                 keyboard
             }
         };
 
+        // Sync compositor with the shared locked modifiers (e.g. NumLock) and clear any stale depressed keys.
+        if let Ok(mut mods) = self.modifiers.lock() {
+            *mods = mods.mask_locks();
+            keyboard.modifiers(0, 0, mods.mask_locks().bits(), 0);
+        }
+
         let vinput = VirtualInput {
             pointer,
             keyboard,
-            modifiers: Arc::new(Mutex::new(XMods::Mod2Mask)),
+            modifiers: self.modifiers.clone(),
         };
 
         self.input_for_client.insert(client, vinput);
@@ -246,12 +254,16 @@ impl VirtualInput {
                     locked: mods_locked,
                     group,
                 } => {
-                    // Synchronize internal modifier state, assuming server is authoritative
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        mods.update_by_mods_event(e);
-                    }
+                    // Preserve NumLock (Mod2Mask) across Modifiers events: leave/release
+                    // resets and macOS FlagsChanged send locked without Mod2Mask, while
+                    // NumLock is toggled explicitly via KeyNumlock key events.
+                    let effective_locked = if let Ok(mut mods) = self.modifiers.lock() {
+                        mods.apply_mods_event(mods_depressed, mods_locked)
+                    } else {
+                        mods_locked
+                    };
                     self.keyboard
-                        .modifiers(mods_depressed, mods_latched, mods_locked, group);
+                        .modifiers(mods_depressed, mods_latched, effective_locked, group);
                 }
             },
         }
@@ -328,13 +340,11 @@ bitflags! {
 }
 
 impl XMods {
-    fn update_by_mods_event(&mut self, evt: KeyboardEvent) {
-        if let KeyboardEvent::Modifiers {
-            depressed, locked, ..
-        } = evt
-        {
-            *self = XMods::from_bits_truncate(depressed) | XMods::from_bits_truncate(locked);
-        }
+    fn apply_mods_event(&mut self, depressed: u32, locked: u32) -> u32 {
+        let preserved_numlock = *self & XMods::Mod2Mask;
+        let effective_locked = (locked & !XMods::Mod2Mask.bits()) | preserved_numlock.bits();
+        *self = XMods::from_bits_truncate(depressed) | XMods::from_bits_truncate(effective_locked);
+        effective_locked
     }
 
     fn update_by_key_event(&mut self, key: u32, state: u8) -> bool {
@@ -381,5 +391,56 @@ impl XMods {
 
     fn mask_pressed(&self) -> XMods {
         *self & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_mods_event_preserves_numlock_on_reset_and_shift_updates() {
+        let mut mods = XMods::Mod2Mask | XMods::ShiftMask | XMods::LockMask;
+
+        // Leave/release sends all-zero Modifiers reset; depressed and CapsLock clear, NumLock stays on.
+        let effective = mods.apply_mods_event(0, 0);
+        assert_eq!(effective, XMods::Mod2Mask.bits());
+        assert_eq!(mods, XMods::Mod2Mask);
+
+        // macOS FlagsChanged or similar sends Shift without Mod2Mask; NumLock still stays on.
+        let effective = mods.apply_mods_event(XMods::ShiftMask.bits(), XMods::LockMask.bits());
+        assert_eq!(effective, (XMods::LockMask | XMods::Mod2Mask).bits());
+        assert_eq!(mods, XMods::ShiftMask | XMods::LockMask | XMods::Mod2Mask);
+
+        // Reset again clears Shift and LockMask while keeping Mod2Mask.
+        let effective = mods.apply_mods_event(0, 0);
+        assert_eq!(effective, XMods::Mod2Mask.bits());
+        assert_eq!(mods, XMods::Mod2Mask);
+    }
+
+    #[test]
+    fn numlock_key_toggles_once_per_press_and_survives_reset() {
+        let mut mods = XMods::Mod2Mask;
+        let numlock = scancode::Linux::KeyNumlock as u32;
+
+        // Press toggles ON -> OFF; release does not toggle again.
+        assert!(mods.update_by_key_event(numlock, 1));
+        assert_eq!(mods.mask_locks(), XMods::empty());
+        assert!(mods.update_by_key_event(numlock, 0));
+        assert_eq!(mods.mask_locks(), XMods::empty());
+
+        // Reset preserves OFF state.
+        assert_eq!(mods.apply_mods_event(0, 0), 0);
+        assert_eq!(mods.mask_locks(), XMods::empty());
+
+        // Press toggles OFF -> ON; release does not toggle again.
+        assert!(mods.update_by_key_event(numlock, 1));
+        assert_eq!(mods.mask_locks(), XMods::Mod2Mask);
+        assert!(mods.update_by_key_event(numlock, 0));
+        assert_eq!(mods.mask_locks(), XMods::Mod2Mask);
+
+        // Reset preserves ON state.
+        assert_eq!(mods.apply_mods_event(0, 0), XMods::Mod2Mask.bits());
+        assert_eq!(mods.mask_locks(), XMods::Mod2Mask);
     }
 }
