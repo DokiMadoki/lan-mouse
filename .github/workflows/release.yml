@@ -76,9 +76,6 @@ jobs:
   windows-release-build:
     runs-on: windows-latest
     steps:
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
     # needed for cache restore
     - name: create gtk dir
       run: mkdir C:\gtk-build\gtk\x64\release
@@ -104,12 +101,13 @@ jobs:
         py -m venv .venv
         .venv\Scripts\activate.ps1
         py -m pip install gvsbuild
-        # see https://github.com/wingtk/gvsbuild/pull/1004
-        Move-Item "C:\Program Files\Git\usr\bin" "C:\Program Files\Git\usr\notbin"
-        Move-Item "C:\Program Files\Git\bin" "C:\Program Files\Git\notbin"
-        gvsbuild build --vs-ver=vs2026 --msys-dir=C:\msys64 gtk4 libadwaita librsvg
-        Move-Item "C:\Program Files\Git\usr\notbin" "C:\Program Files\Git\usr\bin"
-        Move-Item "C:\Program Files\Git\notbin" "C:\Program Files\Git\bin"
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+          gvsbuild build --vs-ver=vs2026 --msys-dir=C:\msys64 gtk4 libadwaita librsvg
+          if ($LASTEXITCODE -eq 0) { break }
+          if ($attempt -eq 3) { exit $LASTEXITCODE }
+          Write-Host "gvsbuild failed (attempt $attempt/3), retrying in 15s..."
+          Start-Sleep -Seconds 15
+        }
     - uses: actions/checkout@v6
     - uses: Swatinem/rust-cache@v2
     - name: Release Build
