@@ -128,6 +128,8 @@ jobs:
     name: "Release"
     needs: [windows-release-build, linux-release-build, linux-arm64-release-build]
     runs-on: "ubuntu-latest"
+    permissions:
+      contents: write
     steps:
     - name: Download build artifacts
       uses: actions/download-artifact@v4
