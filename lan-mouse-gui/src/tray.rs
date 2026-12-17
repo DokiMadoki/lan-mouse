@@ -484,6 +484,7 @@ mod win {
 #[cfg(not(windows))]
 mod non_win {
     use super::{HotkeyPreset, TrayAction};
+    use std::sync::mpsc::Sender;
     // Tray icon & Windows startup integration
 
     pub struct TrayController;
