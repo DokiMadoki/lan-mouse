@@ -1,13 +1,20 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    io,
+    env, fs, io,
+    io::Cursor,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, RwLock, mpsc as std_mpsc},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use arboard::Clipboard;
+use arboard::{Clipboard, ImageData};
 use lan_mouse_ipc::DEFAULT_PORT;
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig,
@@ -23,7 +30,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
-    task::{JoinHandle, spawn_local},
+    task::{JoinHandle, spawn_blocking, spawn_local},
     time,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -35,14 +42,26 @@ use crate::{client::ClientManager, crypto};
 const FRAME_VERSION: u8 = 1;
 const MSG_TEXT: u8 = 1;
 const MSG_KEEPALIVE: u8 = 2;
+const MSG_IMAGE_PNG: u8 = 3;
+const MSG_PING: u8 = 4;
+const MSG_PONG: u8 = 5;
+const MSG_FILE_START: u8 = 6;
+const MSG_FILE_CHUNK: u8 = 7;
+const MSG_FILE_END: u8 = 8;
+
 const FRAME_HEADER_LEN: usize = 8;
 pub(crate) const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const FILE_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_FILE_FRAME_BYTES: usize = 512 * 1024;
+const MAX_FILENAME_BYTES: usize = 512;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const PING_INTERVAL: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const RECONNECT_SCAN_INTERVAL: Duration = Duration::from_secs(3);
-const PEER_SEND_QUEUE: usize = 8;
+const PEER_SEND_QUEUE: usize = 16;
 
 #[cfg(windows)]
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -53,6 +72,22 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 enum ClipboardFrame {
     Text(String),
     KeepAlive,
+    ImagePng(Vec<u8>),
+    Ping(u64),
+    Pong(u64),
+    FileStart {
+        transfer_id: u64,
+        total_size: u64,
+        filename: String,
+    },
+    FileChunk {
+        transfer_id: u64,
+        data: Vec<u8>,
+    },
+    FileEnd {
+        transfer_id: u64,
+        sha256: [u8; 32],
+    },
 }
 
 #[derive(Debug, Error)]
@@ -65,6 +100,8 @@ enum ClipboardProtoError {
     PayloadTooLarge(usize),
     #[error("invalid utf-8 clipboard payload: {0}")]
     InvalidUtf8(#[from] std::string::FromUtf8Error),
+    #[error("malformed frame payload: {0}")]
+    Malformed(&'static str),
 }
 
 #[derive(Debug, Error)]
@@ -73,17 +110,77 @@ enum ClipboardTlsError {
     Rustls(#[from] rustls::Error),
 }
 
+fn max_len_for_msg(msg_type: u8) -> usize {
+    match msg_type {
+        MSG_TEXT => MAX_CLIPBOARD_BYTES,
+        MSG_IMAGE_PNG => MAX_IMAGE_BYTES,
+        MSG_KEEPALIVE => 0,
+        MSG_PING | MSG_PONG => 8,
+        MSG_FILE_START | MSG_FILE_CHUNK | MSG_FILE_END => MAX_FILE_FRAME_BYTES,
+        _ => MAX_IMAGE_BYTES,
+    }
+}
+
 async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &ClipboardFrame,
 ) -> Result<(), ClipboardProtoError> {
+    let mut owned_buf = Vec::new();
     let (msg_type, payload): (u8, &[u8]) = match frame {
-        ClipboardFrame::Text(text) => (MSG_TEXT, text.as_bytes()),
+        ClipboardFrame::Text(text) => {
+            if text.len() > MAX_CLIPBOARD_BYTES {
+                return Err(ClipboardProtoError::PayloadTooLarge(text.len()));
+            }
+            (MSG_TEXT, text.as_bytes())
+        }
         ClipboardFrame::KeepAlive => (MSG_KEEPALIVE, &[]),
+        ClipboardFrame::ImagePng(bytes) => {
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(ClipboardProtoError::PayloadTooLarge(bytes.len()));
+            }
+            (MSG_IMAGE_PNG, bytes.as_slice())
+        }
+        ClipboardFrame::Ping(nonce) => {
+            owned_buf.extend_from_slice(&nonce.to_be_bytes());
+            (MSG_PING, owned_buf.as_slice())
+        }
+        ClipboardFrame::Pong(nonce) => {
+            owned_buf.extend_from_slice(&nonce.to_be_bytes());
+            (MSG_PONG, owned_buf.as_slice())
+        }
+        ClipboardFrame::FileStart {
+            transfer_id,
+            total_size,
+            filename,
+        } => {
+            let name_bytes = filename.as_bytes();
+            if name_bytes.len() > MAX_FILENAME_BYTES {
+                return Err(ClipboardProtoError::PayloadTooLarge(name_bytes.len()));
+            }
+            owned_buf.extend_from_slice(&transfer_id.to_be_bytes());
+            owned_buf.extend_from_slice(&total_size.to_be_bytes());
+            owned_buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+            owned_buf.extend_from_slice(name_bytes);
+            (MSG_FILE_START, owned_buf.as_slice())
+        }
+        ClipboardFrame::FileChunk { transfer_id, data } => {
+            if data.len() + 8 > MAX_FILE_FRAME_BYTES {
+                return Err(ClipboardProtoError::PayloadTooLarge(data.len() + 8));
+            }
+            owned_buf.extend_from_slice(&transfer_id.to_be_bytes());
+            owned_buf.extend_from_slice(data);
+            (MSG_FILE_CHUNK, owned_buf.as_slice())
+        }
+        ClipboardFrame::FileEnd {
+            transfer_id,
+            sha256,
+        } => {
+            owned_buf.extend_from_slice(&transfer_id.to_be_bytes());
+            owned_buf.extend_from_slice(sha256);
+            (MSG_FILE_END, owned_buf.as_slice())
+        }
     };
-    if payload.len() > MAX_CLIPBOARD_BYTES {
-        return Err(ClipboardProtoError::PayloadTooLarge(payload.len()));
-    }
+
     let len_bytes = (payload.len() as u32).to_be_bytes();
     let header = [
         FRAME_VERSION,
@@ -137,7 +234,8 @@ async fn read_frame<R: AsyncRead + Unpin>(
         }
         let msg_type = header[1];
         let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        if len > MAX_CLIPBOARD_BYTES {
+        let max_len = max_len_for_msg(msg_type);
+        if len > max_len {
             return Err(ClipboardProtoError::PayloadTooLarge(len));
         }
         let mut payload = vec![0u8; len];
@@ -150,6 +248,55 @@ async fn read_frame<R: AsyncRead + Unpin>(
                 return Ok(Some(ClipboardFrame::Text(text)));
             }
             MSG_KEEPALIVE => return Ok(Some(ClipboardFrame::KeepAlive)),
+            MSG_IMAGE_PNG => return Ok(Some(ClipboardFrame::ImagePng(payload))),
+            MSG_PING => {
+                let bytes: [u8; 8] = payload
+                    .try_into()
+                    .map_err(|_| ClipboardProtoError::Malformed("ping payload must be 8 bytes"))?;
+                return Ok(Some(ClipboardFrame::Ping(u64::from_be_bytes(bytes))));
+            }
+            MSG_PONG => {
+                let bytes: [u8; 8] = payload
+                    .try_into()
+                    .map_err(|_| ClipboardProtoError::Malformed("pong payload must be 8 bytes"))?;
+                return Ok(Some(ClipboardFrame::Pong(u64::from_be_bytes(bytes))));
+            }
+            MSG_FILE_START => {
+                if payload.len() < 18 {
+                    return Err(ClipboardProtoError::Malformed("truncated FileStart"));
+                }
+                let transfer_id = u64::from_be_bytes(payload[0..8].try_into().unwrap());
+                let total_size = u64::from_be_bytes(payload[8..16].try_into().unwrap());
+                let name_len = u16::from_be_bytes(payload[16..18].try_into().unwrap()) as usize;
+                if payload.len() != 18 + name_len {
+                    return Err(ClipboardProtoError::Malformed("invalid FileStart length"));
+                }
+                let filename = String::from_utf8(payload[18..].to_vec())?;
+                return Ok(Some(ClipboardFrame::FileStart {
+                    transfer_id,
+                    total_size,
+                    filename,
+                }));
+            }
+            MSG_FILE_CHUNK => {
+                if payload.len() < 8 {
+                    return Err(ClipboardProtoError::Malformed("truncated FileChunk"));
+                }
+                let transfer_id = u64::from_be_bytes(payload[0..8].try_into().unwrap());
+                let data = payload[8..].to_vec();
+                return Ok(Some(ClipboardFrame::FileChunk { transfer_id, data }));
+            }
+            MSG_FILE_END => {
+                if payload.len() != 40 {
+                    return Err(ClipboardProtoError::Malformed("invalid FileEnd length"));
+                }
+                let transfer_id = u64::from_be_bytes(payload[0..8].try_into().unwrap());
+                let sha256: [u8; 32] = payload[8..40].try_into().unwrap();
+                return Ok(Some(ClipboardFrame::FileEnd {
+                    transfer_id,
+                    sha256,
+                }));
+            }
             unknown => {
                 log::debug!("ignoring unknown clipboard frame type {unknown} ({len} bytes)");
             }
@@ -309,10 +456,75 @@ fn build_client_config(cert: &Certificate) -> Result<Arc<ClientConfig>, Clipboar
     Ok(Arc::new(cfg))
 }
 
-fn sha256_bytes(text: &str) -> [u8; 32] {
+fn sha256_slice(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
+    hasher.update(bytes);
     hasher.finalize().into()
+}
+
+fn sha256_bytes(text: &str) -> [u8; 32] {
+    sha256_slice(text.as_bytes())
+}
+
+fn encode_rgba_to_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || rgba.len() != width.saturating_mul(height).saturating_mul(4) {
+        return None;
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    if out.len() > MAX_IMAGE_BYTES {
+        log::debug!(
+            "skipping oversized PNG clipboard image ({} bytes)",
+            out.len()
+        );
+        return None;
+    }
+    Some(out)
+}
+
+fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let width = info.width as usize;
+    let height = info.height as usize;
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(width * height * 4);
+            for chunk in raw.as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(width * height * 4);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(width * height * 4);
+            for chunk in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+
+    Some((width, height, rgba))
 }
 
 #[derive(Default)]
@@ -328,11 +540,29 @@ impl ClipboardDeduper {
         }
     }
 
+    fn seed_local_bytes(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES {
+            self.last_seen_hash = Some(sha256_slice(bytes));
+        }
+    }
+
     fn should_emit_local(&mut self, text: &str) -> Option<[u8; 32]> {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
             return None;
         }
         let hash = sha256_bytes(text);
+        if self.last_seen_hash == Some(hash) || self.last_remote_hash == Some(hash) {
+            return None;
+        }
+        self.last_seen_hash = Some(hash);
+        Some(hash)
+    }
+
+    fn should_emit_local_bytes(&mut self, bytes: &[u8]) -> Option<[u8; 32]> {
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let hash = sha256_slice(bytes);
         if self.last_seen_hash == Some(hash) || self.last_remote_hash == Some(hash) {
             return None;
         }
@@ -351,17 +581,42 @@ impl ClipboardDeduper {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ClipboardServiceEvent {
+    PeerChannelStatus {
+        ip: IpAddr,
+        connected: bool,
+        rtt_ms: Option<u32>,
+    },
+    ClipboardActivity {
+        kind: String,
+        direction: String,
+        bytes: usize,
+        peer_ip: Option<IpAddr>,
+    },
+    FileTransferStatus {
+        filename: String,
+        bytes_done: u64,
+        total_bytes: u64,
+        direction: String,
+        peer_ip: IpAddr,
+        completed: bool,
+        error: Option<String>,
+    },
+}
+
 #[derive(Debug)]
 enum WorkerCmd {
-    SetRemote { hash: [u8; 32], text: String },
+    SetRemoteText { hash: [u8; 32], text: String },
+    SetRemoteImage { hash: [u8; 32], png: Vec<u8> },
     SyncNow,
     Shutdown,
 }
 
 #[derive(Debug)]
-struct ClipboardUpdate {
-    hash: [u8; 32],
-    text: String,
+enum ClipboardUpdate {
+    Text { hash: [u8; 32], text: String },
+    Image { hash: [u8; 32], png: Vec<u8> },
 }
 
 #[cfg(windows)]
@@ -404,9 +659,56 @@ fn set_clipboard_text_with_retry(clipboard: &mut Clipboard, text: &str) -> bool 
     false
 }
 
+fn get_clipboard_image_with_retry(clipboard: &mut Clipboard) -> Option<(usize, usize, Vec<u8>)> {
+    const RETRIES: usize = 5;
+    for attempt in 0..RETRIES {
+        match clipboard.get_image() {
+            Ok(img) => return Some((img.width, img.height, img.bytes.into_owned())),
+            Err(arboard::Error::ClipboardOccupied) if attempt + 1 < RETRIES => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(arboard::Error::ContentNotAvailable) => return None,
+            Err(e) => {
+                log::debug!("clipboard image read failed: {e}");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn set_clipboard_image_with_retry(
+    clipboard: &mut Clipboard,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) -> bool {
+    const RETRIES: usize = 5;
+    for attempt in 0..RETRIES {
+        let img = ImageData {
+            width,
+            height,
+            bytes: Cow::Borrowed(rgba),
+        };
+        match clipboard.set_image(img) {
+            Ok(()) => return true,
+            Err(arboard::Error::ClipboardOccupied) if attempt + 1 < RETRIES => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                log::warn!("clipboard image write failed: {e}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
 fn run_clipboard_worker(
     cmd_rx: std_mpsc::Receiver<WorkerCmd>,
     update_tx: mpsc::UnboundedSender<ClipboardUpdate>,
+    text_enabled: Arc<AtomicBool>,
+    images_enabled: Arc<AtomicBool>,
 ) {
     let mut clipboard = match Clipboard::new() {
         Ok(cb) => cb,
@@ -416,9 +718,13 @@ fn run_clipboard_worker(
         }
     };
 
-    let mut deduper = ClipboardDeduper::default();
+    let mut text_deduper = ClipboardDeduper::default();
+    let mut img_deduper = ClipboardDeduper::default();
     if let Some(initial) = get_clipboard_text_with_retry(&mut clipboard) {
-        deduper.seed_local(&initial);
+        text_deduper.seed_local(&initial);
+    } else if let Some((w, h, rgba)) = get_clipboard_image_with_retry(&mut clipboard) {
+        img_deduper.seed_local_bytes(&rgba);
+        let _ = (w, h);
     }
 
     #[cfg(windows)]
@@ -436,8 +742,11 @@ fn run_clipboard_worker(
         let mut should_exit = false;
 
         let mut handle_cmd = |c: WorkerCmd| match c {
-            WorkerCmd::SetRemote { hash, text } => {
-                if deduper.accept_remote(hash)
+            WorkerCmd::SetRemoteText { hash, text } => {
+                if !text_enabled.load(Ordering::Relaxed) {
+                    return;
+                }
+                if text_deduper.accept_remote(hash)
                     && set_clipboard_text_with_retry(&mut clipboard, &text)
                 {
                     #[cfg(windows)]
@@ -445,6 +754,30 @@ fn run_clipboard_worker(
                         last_seq = clipboard_seq_number();
                     }
                     log::debug!("applied remote clipboard text ({} bytes)", text.len());
+                }
+            }
+            WorkerCmd::SetRemoteImage { hash, png } => {
+                if !text_enabled.load(Ordering::Relaxed) || !images_enabled.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                if let Some((w, h, rgba)) = decode_png_to_rgba(&png) {
+                    let rgba_hash = sha256_slice(&rgba);
+                    let _ = img_deduper.accept_remote(rgba_hash);
+                    if img_deduper.accept_remote(hash)
+                        && set_clipboard_image_with_retry(&mut clipboard, w, h, &rgba)
+                    {
+                        #[cfg(windows)]
+                        {
+                            last_seq = clipboard_seq_number();
+                        }
+                        log::debug!(
+                            "applied remote clipboard image ({}x{}, {} bytes PNG)",
+                            w,
+                            h,
+                            png.len()
+                        );
+                    }
                 }
             }
             WorkerCmd::SyncNow => {
@@ -466,6 +799,14 @@ fn run_clipboard_worker(
             break;
         }
 
+        if !text_enabled.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            {
+                last_seq = clipboard_seq_number();
+            }
+            continue;
+        }
+
         #[cfg(windows)]
         let should_read = {
             let seq = clipboard_seq_number();
@@ -481,9 +822,27 @@ fn run_clipboard_worker(
 
         if should_read {
             if let Some(text) = get_clipboard_text_with_retry(&mut clipboard) {
-                if let Some(hash) = deduper.should_emit_local(&text) {
-                    if update_tx.send(ClipboardUpdate { hash, text }).is_err() {
+                if let Some(hash) = text_deduper.should_emit_local(&text) {
+                    if update_tx
+                        .send(ClipboardUpdate::Text { hash, text })
+                        .is_err()
+                    {
                         break;
+                    }
+                }
+            } else if images_enabled.load(Ordering::Relaxed) {
+                if let Some((w, h, rgba)) = get_clipboard_image_with_retry(&mut clipboard) {
+                    if img_deduper.should_emit_local_bytes(&rgba).is_some() {
+                        if let Some(png) = encode_rgba_to_png(w, h, &rgba) {
+                            let hash = sha256_slice(&png);
+                            let _ = img_deduper.accept_remote(hash);
+                            if update_tx
+                                .send(ClipboardUpdate::Image { hash, png })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -491,26 +850,47 @@ fn run_clipboard_worker(
     }
 }
 
+#[derive(Debug, Clone)]
+enum OutboundPayload {
+    Text(Arc<String>),
+    ImagePng(Arc<Vec<u8>>),
+    FileFrame(ClipboardFrame),
+}
+
 enum ServiceCmd {
     ChangePort(u16),
     SyncNow,
     SyncClient(Option<SocketAddr>),
+    SendFile {
+        peer_ip: Option<IpAddr>,
+        path: PathBuf,
+    },
 }
 
 struct PeerHandle {
     ip: IpAddr,
-    tx: mpsc::Sender<Arc<String>>,
-    last_sent_hash: Option<[u8; 32]>,
+    tx: mpsc::Sender<OutboundPayload>,
+    last_sent_text_hash: Option<[u8; 32]>,
+    last_sent_image_hash: Option<[u8; 32]>,
 }
 
 enum InternalEvent {
     PeerConnected {
         id: u64,
         ip: IpAddr,
-        tx: mpsc::Sender<Arc<String>>,
+        tx: mpsc::Sender<OutboundPayload>,
     },
     PeerText {
+        ip: IpAddr,
         text: String,
+    },
+    PeerImage {
+        ip: IpAddr,
+        png: Vec<u8>,
+    },
+    PeerRtt {
+        ip: IpAddr,
+        rtt_ms: u32,
     },
     PeerDisconnected {
         id: u64,
@@ -519,6 +899,7 @@ enum InternalEvent {
     ConnectFailed {
         ip: IpAddr,
     },
+    FileEvent(ClipboardServiceEvent),
 }
 
 #[derive(Default)]
@@ -550,9 +931,11 @@ impl BackoffState {
 }
 
 pub(crate) struct ClipboardService {
-    enabled: bool,
+    enabled: Arc<AtomicBool>,
+    images_enabled: Arc<AtomicBool>,
     cmd_tx: Option<mpsc::UnboundedSender<ServiceCmd>>,
     worker_tx: Option<std_mpsc::Sender<WorkerCmd>>,
+    event_rx: mpsc::UnboundedReceiver<ClipboardServiceEvent>,
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
     worker_thread: Option<thread::JoinHandle<()>>,
@@ -561,32 +944,35 @@ pub(crate) struct ClipboardService {
 impl ClipboardService {
     pub(crate) fn new(
         enabled: bool,
+        images_enabled: bool,
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
         client_manager: ClientManager,
     ) -> Self {
         let cancel = CancellationToken::new();
+        let enabled_flag = Arc::new(AtomicBool::new(enabled));
+        let images_flag = Arc::new(AtomicBool::new(images_enabled));
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
         if !enabled {
-            log::info!("clipboard sync disabled by configuration");
-            return Self {
-                enabled: false,
-                cmd_tx: None,
-                worker_tx: None,
-                cancel,
-                task: None,
-                worker_thread: None,
-            };
+            log::info!(
+                "clipboard sync paused by configuration (mTLS channel still active for file/ping)"
+            );
         }
 
         let server_cfg = match build_server_config(&cert, authorized_keys) {
             Ok(cfg) => cfg,
             Err(e) => {
-                log::warn!("clipboard sync disabled: failed to build TLS server config: {e}");
+                log::warn!(
+                    "clipboard/file channel disabled: failed to build TLS server config: {e}"
+                );
                 return Self {
-                    enabled: false,
+                    enabled: enabled_flag,
+                    images_enabled: images_flag,
                     cmd_tx: None,
                     worker_tx: None,
+                    event_rx,
                     cancel,
                     task: None,
                     worker_thread: None,
@@ -596,11 +982,15 @@ impl ClipboardService {
         let client_cfg = match build_client_config(&cert) {
             Ok(cfg) => cfg,
             Err(e) => {
-                log::warn!("clipboard sync disabled: failed to build TLS client config: {e}");
+                log::warn!(
+                    "clipboard/file channel disabled: failed to build TLS client config: {e}"
+                );
                 return Self {
-                    enabled: false,
+                    enabled: enabled_flag,
+                    images_enabled: images_flag,
                     cmd_tx: None,
                     worker_tx: None,
+                    event_rx,
                     cancel,
                     task: None,
                     worker_thread: None,
@@ -610,17 +1000,22 @@ impl ClipboardService {
 
         let (worker_tx, worker_rx) = std_mpsc::channel();
         let (update_tx, update_rx) = mpsc::unbounded_channel();
+        let worker_enabled = Arc::clone(&enabled_flag);
+        let worker_images = Arc::clone(&images_flag);
         let worker_thread = match thread::Builder::new()
             .name("clipboard".into())
-            .spawn(move || run_clipboard_worker(worker_rx, update_tx))
-        {
+            .spawn(move || {
+                run_clipboard_worker(worker_rx, update_tx, worker_enabled, worker_images)
+            }) {
             Ok(handle) => Some(handle),
             Err(e) => {
                 log::warn!("clipboard sync disabled: failed to spawn clipboard thread: {e}");
                 return Self {
-                    enabled: false,
+                    enabled: enabled_flag,
+                    images_enabled: images_flag,
                     cmd_tx: None,
                     worker_tx: None,
+                    event_rx,
                     cancel,
                     task: None,
                     worker_thread: None,
@@ -631,6 +1026,8 @@ impl ClipboardService {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let worker_tx_clone = worker_tx.clone();
         let cancel_clone = cancel.clone();
+        let coord_enabled = Arc::clone(&enabled_flag);
+        let coord_images = Arc::clone(&images_flag);
         let task = spawn_local(run_coordinator(
             port,
             TlsAcceptor::from(server_cfg),
@@ -639,16 +1036,42 @@ impl ClipboardService {
             cmd_rx,
             update_rx,
             worker_tx_clone,
+            event_tx,
+            coord_enabled,
+            coord_images,
             cancel_clone,
         ));
 
         Self {
-            enabled: true,
+            enabled: enabled_flag,
+            images_enabled: images_flag,
             cmd_tx: Some(cmd_tx),
             worker_tx: Some(worker_tx),
+            event_rx,
             cancel,
             task: Some(task),
             worker_thread,
+        }
+    }
+
+    pub(crate) async fn event(&mut self) -> ClipboardServiceEvent {
+        match self.event_rx.recv().await {
+            Some(ev) => ev,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn set_config(&self, enabled: bool, images_enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        self.images_enabled.store(images_enabled, Ordering::Relaxed);
+        if enabled {
+            self.sync_now();
+        }
+    }
+
+    pub(crate) fn send_file(&self, peer_ip: Option<IpAddr>, path: PathBuf) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(ServiceCmd::SendFile { peer_ip, path });
         }
     }
 
@@ -659,7 +1082,7 @@ impl ClipboardService {
     }
 
     pub(crate) fn sync_now(&self) {
-        if !self.enabled {
+        if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
         if let Some(tx) = &self.worker_tx {
@@ -671,14 +1094,13 @@ impl ClipboardService {
     }
 
     pub(crate) fn sync_client(&self, addr: Option<SocketAddr>) {
-        if !self.enabled {
-            return;
-        }
-        if let Some(tx) = &self.worker_tx {
-            let _ = tx.send(WorkerCmd::SyncNow);
-        }
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(ServiceCmd::SyncClient(addr));
+        }
+        if self.enabled.load(Ordering::Relaxed) {
+            if let Some(tx) = &self.worker_tx {
+                let _ = tx.send(WorkerCmd::SyncNow);
+            }
         }
     }
 
@@ -704,7 +1126,7 @@ async fn bind_listener(port: u16) -> Option<TcpListener> {
     let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
     match TcpListener::bind(addr).await {
         Ok(listener) => {
-            log::info!("clipboard mTLS listener bound on {addr}");
+            log::info!("clipboard/transfer mTLS listener bound on {addr}");
             Some(listener)
         }
         Err(e) => {
@@ -723,6 +1145,9 @@ async fn run_coordinator(
     mut cmd_rx: mpsc::UnboundedReceiver<ServiceCmd>,
     mut update_rx: mpsc::UnboundedReceiver<ClipboardUpdate>,
     worker_tx: std_mpsc::Sender<WorkerCmd>,
+    event_tx: mpsc::UnboundedSender<ClipboardServiceEvent>,
+    enabled: Arc<AtomicBool>,
+    images_enabled: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) {
     let mut listener = bind_listener(initial_port).await;
@@ -731,8 +1156,10 @@ async fn run_coordinator(
     let mut peers: HashMap<u64, PeerHandle> = HashMap::new();
     let mut connecting_ips: HashSet<IpAddr> = HashSet::new();
     let mut backoffs: HashMap<IpAddr, BackoffState> = HashMap::new();
-    let mut latest_local: Option<([u8; 32], Arc<String>)> = None;
+    let mut latest_text: Option<([u8; 32], Arc<String>)> = None;
+    let mut latest_image: Option<([u8; 32], Arc<Vec<u8>>)> = None;
     let mut next_peer_id: u64 = 1;
+    let mut next_transfer_id: u64 = 1;
 
     let mut scan_timer = time::interval(RECONNECT_SCAN_INTERVAL);
     scan_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -763,7 +1190,12 @@ async fn run_coordinator(
                         listener = bind_listener(port).await;
                     }
                     ServiceCmd::SyncNow => {
-                        send_latest_to_peers(&mut peers, latest_local.as_ref());
+                        if enabled.load(Ordering::Relaxed) {
+                            send_latest_text_to_peers(&mut peers, latest_text.as_ref());
+                            if images_enabled.load(Ordering::Relaxed) {
+                                send_latest_image_to_peers(&mut peers, latest_image.as_ref());
+                            }
+                        }
                     }
                     ServiceCmd::SyncClient(addr) => {
                         if let Some(addr) = addr {
@@ -782,14 +1214,86 @@ async fn run_coordinator(
                                 );
                             }
                         }
-                        send_latest_to_peers(&mut peers, latest_local.as_ref());
+                        if enabled.load(Ordering::Relaxed) {
+                            send_latest_text_to_peers(&mut peers, latest_text.as_ref());
+                            if images_enabled.load(Ordering::Relaxed) {
+                                send_latest_image_to_peers(&mut peers, latest_image.as_ref());
+                            }
+                        }
+                    }
+                    ServiceCmd::SendFile { peer_ip, path } => {
+                        let targets: Vec<(IpAddr, mpsc::Sender<OutboundPayload>)> = peers
+                            .values()
+                            .filter(|p| peer_ip.is_none_or(|target| target == p.ip))
+                            .map(|p| (p.ip, p.tx.clone()))
+                            .collect();
+                        if targets.is_empty() {
+                            let filename = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                            let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+                                filename,
+                                bytes_done: 0,
+                                total_bytes: 0,
+                                direction: "send".to_owned(),
+                                peer_ip: peer_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                                completed: true,
+                                error: Some("no connected mTLS peer available".to_owned()),
+                            });
+                        } else {
+                            let mut seen_ips = HashSet::new();
+                            for (ip, tx) in targets {
+                                if !seen_ips.insert(ip) {
+                                    continue;
+                                }
+                                let transfer_id = next_transfer_id;
+                                next_transfer_id = next_transfer_id.wrapping_add(1);
+                                let path_clone = path.clone();
+                                let ev_tx = event_tx.clone();
+                                spawn_local(async move {
+                                    send_file_to_peer(transfer_id, ip, path_clone, tx, ev_tx).await;
+                                });
+                            }
+                        }
                     }
                 }
             }
             Some(update) = update_rx.recv() => {
-                let text = Arc::new(update.text);
-                latest_local = Some((update.hash, text.clone()));
-                send_latest_to_peers(&mut peers, latest_local.as_ref());
+                match update {
+                    ClipboardUpdate::Text { hash, text } => {
+                        let bytes = text.len();
+                        let text = Arc::new(text);
+                        latest_text = Some((hash, text));
+                        if enabled.load(Ordering::Relaxed) {
+                            let sent = send_latest_text_to_peers(&mut peers, latest_text.as_ref());
+                            if sent > 0 {
+                                let _ = event_tx.send(ClipboardServiceEvent::ClipboardActivity {
+                                    kind: "text".to_owned(),
+                                    direction: "sent".to_owned(),
+                                    bytes,
+                                    peer_ip: None,
+                                });
+                            }
+                        }
+                    }
+                    ClipboardUpdate::Image { hash, png } => {
+                        let bytes = png.len();
+                        let png = Arc::new(png);
+                        latest_image = Some((hash, png));
+                        if enabled.load(Ordering::Relaxed) && images_enabled.load(Ordering::Relaxed) {
+                            let sent = send_latest_image_to_peers(&mut peers, latest_image.as_ref());
+                            if sent > 0 {
+                                let _ = event_tx.send(ClipboardServiceEvent::ClipboardActivity {
+                                    kind: "image".to_owned(),
+                                    direction: "sent".to_owned(),
+                                    bytes,
+                                    peer_ip: None,
+                                });
+                            }
+                        }
+                    }
+                }
             }
             Some(ev) = internal_rx.recv() => {
                 match ev {
@@ -799,23 +1303,78 @@ async fn run_coordinator(
                         peers.insert(id, PeerHandle {
                             ip,
                             tx,
-                            last_sent_hash: None,
+                            last_sent_text_hash: None,
+                            last_sent_image_hash: None,
                         });
-                        send_latest_to_peers(&mut peers, latest_local.as_ref());
-                    }
-                    InternalEvent::PeerText { text } => {
-                        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES {
-                            let hash = sha256_bytes(&text);
-                            let _ = worker_tx.send(WorkerCmd::SetRemote { hash, text });
+                        let _ = event_tx.send(ClipboardServiceEvent::PeerChannelStatus {
+                            ip,
+                            connected: true,
+                            rtt_ms: None,
+                        });
+                        if enabled.load(Ordering::Relaxed) {
+                            send_latest_text_to_peers(&mut peers, latest_text.as_ref());
+                            if images_enabled.load(Ordering::Relaxed) {
+                                send_latest_image_to_peers(&mut peers, latest_image.as_ref());
+                            }
                         }
+                    }
+                    InternalEvent::PeerText { ip, text } => {
+                        if enabled.load(Ordering::Relaxed)
+                            && !text.is_empty()
+                            && text.len() <= MAX_CLIPBOARD_BYTES
+                        {
+                            let bytes = text.len();
+                            let hash = sha256_bytes(&text);
+                            let _ = worker_tx.send(WorkerCmd::SetRemoteText { hash, text });
+                            let _ = event_tx.send(ClipboardServiceEvent::ClipboardActivity {
+                                kind: "text".to_owned(),
+                                direction: "received".to_owned(),
+                                bytes,
+                                peer_ip: Some(ip),
+                            });
+                        }
+                    }
+                    InternalEvent::PeerImage { ip, png } => {
+                        if enabled.load(Ordering::Relaxed)
+                            && images_enabled.load(Ordering::Relaxed)
+                            && !png.is_empty()
+                            && png.len() <= MAX_IMAGE_BYTES
+                        {
+                            let bytes = png.len();
+                            let hash = sha256_slice(&png);
+                            let _ = worker_tx.send(WorkerCmd::SetRemoteImage { hash, png });
+                            let _ = event_tx.send(ClipboardServiceEvent::ClipboardActivity {
+                                kind: "image".to_owned(),
+                                direction: "received".to_owned(),
+                                bytes,
+                                peer_ip: Some(ip),
+                            });
+                        }
+                    }
+                    InternalEvent::PeerRtt { ip, rtt_ms } => {
+                        let _ = event_tx.send(ClipboardServiceEvent::PeerChannelStatus {
+                            ip,
+                            connected: true,
+                            rtt_ms: Some(rtt_ms),
+                        });
                     }
                     InternalEvent::PeerDisconnected { id, ip } => {
                         peers.remove(&id);
                         connecting_ips.remove(&ip);
+                        if !has_connected_ip(&peers, ip) {
+                            let _ = event_tx.send(ClipboardServiceEvent::PeerChannelStatus {
+                                ip,
+                                connected: false,
+                                rtt_ms: None,
+                            });
+                        }
                     }
                     InternalEvent::ConnectFailed { ip } => {
                         connecting_ips.remove(&ip);
                         backoffs.entry(ip).or_default().record_failure(Instant::now());
+                    }
+                    InternalEvent::FileEvent(ev) => {
+                        let _ = event_tx.send(ev);
                     }
                 }
             }
@@ -879,25 +1438,302 @@ fn collect_active_peer_addrs(client_manager: &ClientManager) -> Vec<SocketAddr> 
     addrs
 }
 
-fn send_latest_to_peers(
+fn send_latest_text_to_peers(
     peers: &mut HashMap<u64, PeerHandle>,
-    latest_local: Option<&([u8; 32], Arc<String>)>,
-) {
-    let Some((hash, text)) = latest_local else {
-        return;
+    latest: Option<&([u8; 32], Arc<String>)>,
+) -> usize {
+    let Some((hash, text)) = latest else {
+        return 0;
     };
+    let mut sent = 0usize;
     for peer in peers.values_mut() {
-        if peer.last_sent_hash == Some(*hash) {
+        if peer.last_sent_text_hash == Some(*hash) {
             continue;
         }
-        match peer.tx.try_send(text.clone()) {
-            Ok(()) => peer.last_sent_hash = Some(*hash),
+        match peer.tx.try_send(OutboundPayload::Text(text.clone())) {
+            Ok(()) => {
+                peer.last_sent_text_hash = Some(*hash);
+                sent += 1;
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 log::debug!("clipboard send queue full for {}", peer.ip);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
+    sent
+}
+
+fn send_latest_image_to_peers(
+    peers: &mut HashMap<u64, PeerHandle>,
+    latest: Option<&([u8; 32], Arc<Vec<u8>>)>,
+) -> usize {
+    let Some((hash, png)) = latest else {
+        return 0;
+    };
+    let mut sent = 0usize;
+    for peer in peers.values_mut() {
+        if peer.last_sent_image_hash == Some(*hash) {
+            continue;
+        }
+        match peer.tx.try_send(OutboundPayload::ImagePng(png.clone())) {
+            Ok(()) => {
+                peer.last_sent_image_hash = Some(*hash);
+                sent += 1;
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                log::debug!("clipboard image send queue full for {}", peer.ip);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+    sent
+}
+
+fn downloads_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(profile) = env::var("USERPROFILE") {
+        return PathBuf::from(profile).join("Downloads");
+    }
+    #[cfg(not(windows))]
+    if let Ok(home) = env::var("HOME") {
+        return PathBuf::from(home).join("Downloads");
+    }
+    env::temp_dir()
+}
+
+fn sanitize_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = Path::new(trimmed)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    Some(name)
+}
+
+fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let ext = path.extension().and_then(|e| e.to_str());
+    for i in 1..10_000 {
+        let numbered = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
+            _ => format!("{stem} ({i})"),
+        };
+        let p = dir.join(numbered);
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{filename}.recv"))
+}
+
+async fn send_file_to_peer(
+    transfer_id: u64,
+    ip: IpAddr,
+    path: PathBuf,
+    tx: mpsc::Sender<OutboundPayload>,
+    event_tx: mpsc::UnboundedSender<ClipboardServiceEvent>,
+) {
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".to_owned());
+
+    let meta_res = spawn_blocking({
+        let path = path.clone();
+        move || fs::metadata(&path)
+    })
+    .await;
+
+    let total_size = match meta_res {
+        Ok(Ok(m)) if m.is_file() => m.len(),
+        Ok(Ok(_)) => {
+            let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done: 0,
+                total_bytes: 0,
+                direction: "send".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some("selected path is not a regular file".to_owned()),
+            });
+            return;
+        }
+        Ok(Err(e)) => {
+            let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done: 0,
+                total_bytes: 0,
+                direction: "send".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some(format!("cannot read file: {e}")),
+            });
+            return;
+        }
+        Err(e) => {
+            let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done: 0,
+                total_bytes: 0,
+                direction: "send".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some(format!("task failed: {e}")),
+            });
+            return;
+        }
+    };
+
+    if tx
+        .send(OutboundPayload::FileFrame(ClipboardFrame::FileStart {
+            transfer_id,
+            total_size,
+            filename: filename.clone(),
+        }))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+        filename: filename.clone(),
+        bytes_done: 0,
+        total_bytes: total_size,
+        direction: "send".to_owned(),
+        peer_ip: ip,
+        completed: false,
+        error: None,
+    });
+
+    let read_res = spawn_blocking({
+        let path = path.clone();
+        move || -> io::Result<(Vec<Vec<u8>>, [u8; 32])> {
+            use io::Read;
+            let mut file = fs::File::open(&path)?;
+            let mut hasher = Sha256::new();
+            let mut chunks = Vec::new();
+            let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                chunks.push(buf[..n].to_vec());
+            }
+            Ok((chunks, hasher.finalize().into()))
+        }
+    })
+    .await;
+
+    let (chunks, sha256) = match read_res {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
+            let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done: 0,
+                total_bytes: total_size,
+                direction: "send".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some(format!("file read error: {e}")),
+            });
+            return;
+        }
+        Err(e) => {
+            let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done: 0,
+                total_bytes: total_size,
+                direction: "send".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some(format!("file read join error: {e}")),
+            });
+            return;
+        }
+    };
+
+    let mut sent_bytes = 0u64;
+    for chunk in chunks {
+        sent_bytes += chunk.len() as u64;
+        if tx
+            .send(OutboundPayload::FileFrame(ClipboardFrame::FileChunk {
+                transfer_id,
+                data: chunk,
+            }))
+            .await
+            .is_err()
+        {
+            let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done: sent_bytes,
+                total_bytes: total_size,
+                direction: "send".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some("peer disconnected during transfer".to_owned()),
+            });
+            return;
+        }
+        let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+            filename: filename.clone(),
+            bytes_done: sent_bytes,
+            total_bytes: total_size,
+            direction: "send".to_owned(),
+            peer_ip: ip,
+            completed: false,
+            error: None,
+        });
+    }
+
+    if tx
+        .send(OutboundPayload::FileFrame(ClipboardFrame::FileEnd {
+            transfer_id,
+            sha256,
+        }))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    log::info!("sent file '{filename}' ({total_size} bytes) to {ip}");
+    let _ = event_tx.send(ClipboardServiceEvent::FileTransferStatus {
+        filename,
+        bytes_done: total_size,
+        total_bytes: total_size,
+        direction: "send".to_owned(),
+        peer_ip: ip,
+        completed: true,
+        error: None,
+    });
+}
+
+struct IncomingFileTransfer {
+    filename: String,
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    total_size: u64,
+    bytes_done: u64,
+    file: fs::File,
+    hasher: Sha256,
 }
 
 fn spawn_outbound(
@@ -995,7 +1831,7 @@ async fn run_tls_peer_loop<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + 'static,
 {
-    let (tx, mut rx) = mpsc::channel::<Arc<String>>(PEER_SEND_QUEUE);
+    let (tx, mut rx) = mpsc::channel::<OutboundPayload>(PEER_SEND_QUEUE);
     if internal_tx
         .send(InternalEvent::PeerConnected { id, ip, tx })
         .is_err()
@@ -1005,16 +1841,70 @@ async fn run_tls_peer_loop<S>(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let peer_cancel = cancel.child_token();
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ClipboardFrame>();
+    let pending_ping: Arc<std::sync::Mutex<Option<(u64, Instant)>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     let read_cancel = peer_cancel.clone();
     let read_tx = internal_tx.clone();
+    let read_ping = Arc::clone(&pending_ping);
     let read_fut = async move {
+        let mut incoming_files: HashMap<u64, IncomingFileTransfer> = HashMap::new();
         loop {
             tokio::select! {
                 _ = read_cancel.cancelled() => break,
                 read_res = time::timeout(READ_TIMEOUT, read_frame(&mut reader)) => match read_res {
                     Ok(Ok(Some(ClipboardFrame::Text(text)))) => {
-                        let _ = read_tx.send(InternalEvent::PeerText { text });
+                        let _ = read_tx.send(InternalEvent::PeerText { ip, text });
+                    }
+                    Ok(Ok(Some(ClipboardFrame::ImagePng(png)))) => {
+                        let _ = read_tx.send(InternalEvent::PeerImage { ip, png });
+                    }
+                    Ok(Ok(Some(ClipboardFrame::Ping(nonce)))) => {
+                        let _ = ctrl_tx.send(ClipboardFrame::Pong(nonce));
+                    }
+                    Ok(Ok(Some(ClipboardFrame::Pong(nonce)))) => {
+                        let rtt = {
+                            let mut guard = read_ping.lock().unwrap();
+                            match *guard {
+                                Some((expected, sent_at)) if expected == nonce => {
+                                    *guard = None;
+                                    Some(sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32)
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(rtt_ms) = rtt {
+                            let _ = read_tx.send(InternalEvent::PeerRtt { ip, rtt_ms });
+                        }
+                    }
+                    Ok(Ok(Some(ClipboardFrame::FileStart { transfer_id, total_size, filename }))) => {
+                        handle_incoming_file_start(
+                            ip,
+                            transfer_id,
+                            total_size,
+                            &filename,
+                            &mut incoming_files,
+                            &read_tx,
+                        );
+                    }
+                    Ok(Ok(Some(ClipboardFrame::FileChunk { transfer_id, data }))) => {
+                        handle_incoming_file_chunk(
+                            ip,
+                            transfer_id,
+                            &data,
+                            &mut incoming_files,
+                            &read_tx,
+                        );
+                    }
+                    Ok(Ok(Some(ClipboardFrame::FileEnd { transfer_id, sha256 }))) => {
+                        handle_incoming_file_end(
+                            ip,
+                            transfer_id,
+                            sha256,
+                            &mut incoming_files,
+                            &read_tx,
+                        );
                     }
                     Ok(Ok(Some(ClipboardFrame::KeepAlive))) => {}
                     Ok(Ok(None)) => {
@@ -1032,25 +1922,64 @@ async fn run_tls_peer_loop<S>(
                 }
             }
         }
+        for (_, transfer) in incoming_files.drain() {
+            drop(transfer.file);
+            let _ = fs::remove_file(&transfer.temp_path);
+        }
         read_cancel.cancel();
     };
 
     let write_cancel = peer_cancel.clone();
+    let write_ping = Arc::clone(&pending_ping);
     let write_fut = async move {
         let mut keepalive = time::interval(KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut ping_timer = time::interval(PING_INTERVAL);
+        ping_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut nonce_counter = 1u64;
+
         loop {
             tokio::select! {
                 _ = write_cancel.cancelled() => break,
+                Some(ctrl) = ctrl_rx.recv() => {
+                    if let Err(e) = write_frame(&mut writer, &ctrl).await {
+                        log::debug!("clipboard ctrl write to {ip} failed: {e}");
+                        break;
+                    }
+                }
                 msg = rx.recv() => match msg {
-                    Some(text) => {
+                    Some(OutboundPayload::Text(text)) => {
                         if let Err(e) = write_frame(&mut writer, &ClipboardFrame::Text((*text).clone())).await {
                             log::debug!("clipboard write to {ip} failed: {e}");
                             break;
                         }
                     }
+                    Some(OutboundPayload::ImagePng(png)) => {
+                        if let Err(e) = write_frame(&mut writer, &ClipboardFrame::ImagePng((*png).clone())).await {
+                            log::debug!("clipboard image write to {ip} failed: {e}");
+                            break;
+                        }
+                    }
+                    Some(OutboundPayload::FileFrame(frame)) => {
+                        if let Err(e) = write_frame(&mut writer, &frame).await {
+                            log::debug!("file frame write to {ip} failed: {e}");
+                            break;
+                        }
+                    }
                     None => break,
                 },
+                _ = ping_timer.tick() => {
+                    let nonce = nonce_counter;
+                    nonce_counter = nonce_counter.wrapping_add(1);
+                    {
+                        let mut guard = write_ping.lock().unwrap();
+                        *guard = Some((nonce, Instant::now()));
+                    }
+                    if let Err(e) = write_frame(&mut writer, &ClipboardFrame::Ping(nonce)).await {
+                        log::debug!("clipboard ping to {ip} failed: {e}");
+                        break;
+                    }
+                }
                 _ = keepalive.tick() => {
                     if let Err(e) = write_frame(&mut writer, &ClipboardFrame::KeepAlive).await {
                         log::debug!("clipboard keepalive to {ip} failed: {e}");
@@ -1065,6 +1994,208 @@ async fn run_tls_peer_loop<S>(
     tokio::join!(read_fut, write_fut);
 
     let _ = internal_tx.send(InternalEvent::PeerDisconnected { id, ip });
+}
+
+fn handle_incoming_file_start(
+    ip: IpAddr,
+    transfer_id: u64,
+    total_size: u64,
+    raw_filename: &str,
+    incoming_files: &mut HashMap<u64, IncomingFileTransfer>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+) {
+    let Some(filename) = sanitize_filename(raw_filename) else {
+        let _ = internal_tx.send(InternalEvent::FileEvent(
+            ClipboardServiceEvent::FileTransferStatus {
+                filename: raw_filename.to_owned(),
+                bytes_done: 0,
+                total_bytes: total_size,
+                direction: "receive".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some("rejected invalid filename".to_owned()),
+            },
+        ));
+        return;
+    };
+
+    let dir = downloads_dir();
+    if let Err(e) = fs::create_dir_all(&dir) {
+        let _ = internal_tx.send(InternalEvent::FileEvent(
+            ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done: 0,
+                total_bytes: total_size,
+                direction: "receive".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some(format!("failed to access Downloads directory: {e}")),
+            },
+        ));
+        return;
+    }
+
+    let final_path = unique_dest_path(&dir, &filename);
+    let temp_path = dir.join(format!(".lan-mouse-tmp-{transfer_id}-{filename}"));
+    match fs::File::create(&temp_path) {
+        Ok(file) => {
+            incoming_files.insert(
+                transfer_id,
+                IncomingFileTransfer {
+                    filename: filename.clone(),
+                    temp_path,
+                    final_path,
+                    total_size,
+                    bytes_done: 0,
+                    file,
+                    hasher: Sha256::new(),
+                },
+            );
+            let _ = internal_tx.send(InternalEvent::FileEvent(
+                ClipboardServiceEvent::FileTransferStatus {
+                    filename,
+                    bytes_done: 0,
+                    total_bytes: total_size,
+                    direction: "receive".to_owned(),
+                    peer_ip: ip,
+                    completed: false,
+                    error: None,
+                },
+            ));
+        }
+        Err(e) => {
+            let _ = internal_tx.send(InternalEvent::FileEvent(
+                ClipboardServiceEvent::FileTransferStatus {
+                    filename,
+                    bytes_done: 0,
+                    total_bytes: total_size,
+                    direction: "receive".to_owned(),
+                    peer_ip: ip,
+                    completed: true,
+                    error: Some(format!("failed to create file: {e}")),
+                },
+            ));
+        }
+    }
+}
+
+fn handle_incoming_file_chunk(
+    ip: IpAddr,
+    transfer_id: u64,
+    data: &[u8],
+    incoming_files: &mut HashMap<u64, IncomingFileTransfer>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+) {
+    use io::Write;
+    let Some(transfer) = incoming_files.get_mut(&transfer_id) else {
+        return;
+    };
+    if let Err(e) = transfer.file.write_all(data) {
+        let filename = transfer.filename.clone();
+        let total_bytes = transfer.total_size;
+        let bytes_done = transfer.bytes_done;
+        if let Some(t) = incoming_files.remove(&transfer_id) {
+            drop(t.file);
+            let _ = fs::remove_file(&t.temp_path);
+        }
+        let _ = internal_tx.send(InternalEvent::FileEvent(
+            ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done,
+                total_bytes,
+                direction: "receive".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some(format!("write failed: {e}")),
+            },
+        ));
+        return;
+    }
+    transfer.hasher.update(data);
+    transfer.bytes_done += data.len() as u64;
+    let _ = internal_tx.send(InternalEvent::FileEvent(
+        ClipboardServiceEvent::FileTransferStatus {
+            filename: transfer.filename.clone(),
+            bytes_done: transfer.bytes_done,
+            total_bytes: transfer.total_size,
+            direction: "receive".to_owned(),
+            peer_ip: ip,
+            completed: false,
+            error: None,
+        },
+    ));
+}
+
+fn handle_incoming_file_end(
+    ip: IpAddr,
+    transfer_id: u64,
+    expected_sha256: [u8; 32],
+    incoming_files: &mut HashMap<u64, IncomingFileTransfer>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+) {
+    use io::Write;
+    let Some(mut transfer) = incoming_files.remove(&transfer_id) else {
+        return;
+    };
+    let _ = transfer.file.flush();
+    drop(transfer.file);
+
+    let actual_sha256: [u8; 32] = transfer.hasher.finalize().into();
+    if actual_sha256 != expected_sha256 {
+        let _ = fs::remove_file(&transfer.temp_path);
+        let _ = internal_tx.send(InternalEvent::FileEvent(
+            ClipboardServiceEvent::FileTransferStatus {
+                filename: transfer.filename,
+                bytes_done: transfer.bytes_done,
+                total_bytes: transfer.total_size,
+                direction: "receive".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some("SHA-256 checksum mismatch".to_owned()),
+            },
+        ));
+        return;
+    }
+
+    if let Err(e) = fs::rename(&transfer.temp_path, &transfer.final_path) {
+        let _ = fs::remove_file(&transfer.temp_path);
+        let _ = internal_tx.send(InternalEvent::FileEvent(
+            ClipboardServiceEvent::FileTransferStatus {
+                filename: transfer.filename,
+                bytes_done: transfer.bytes_done,
+                total_bytes: transfer.total_size,
+                direction: "receive".to_owned(),
+                peer_ip: ip,
+                completed: true,
+                error: Some(format!("failed to save file: {e}")),
+            },
+        ));
+        return;
+    }
+
+    let saved_name = transfer
+        .final_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(transfer.filename);
+    log::info!(
+        "received file '{}' ({} bytes) from {} -> {:?}",
+        saved_name,
+        transfer.bytes_done,
+        ip,
+        transfer.final_path
+    );
+    let _ = internal_tx.send(InternalEvent::FileEvent(
+        ClipboardServiceEvent::FileTransferStatus {
+            filename: saved_name,
+            bytes_done: transfer.bytes_done,
+            total_bytes: transfer.total_size,
+            direction: "receive".to_owned(),
+            peer_ip: ip,
+            completed: true,
+            error: None,
+        },
+    ));
 }
 
 #[cfg(test)]
@@ -1112,6 +2243,100 @@ mod tests {
         assert_eq!(
             read_frame(&mut rx).await.unwrap(),
             Some(ClipboardFrame::Text("x".repeat(1024 * 1024)))
+        );
+        assert_eq!(read_frame(&mut rx).await.unwrap(), None);
+
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn frame_roundtrip_image_ping_pong_and_file_transfer() {
+        let (mut tx, mut rx) = duplex(2 * 1024 * 1024);
+        let rgba = vec![
+            255, 143, 171, 255, 199, 146, 234, 255, 128, 237, 153, 255, 20, 16, 27, 255,
+        ];
+        let png = encode_rgba_to_png(2, 2, &rgba).expect("png encode");
+        let file_data = b"sakura-lan-mouse-transfer-payload".to_vec();
+        let file_sha = sha256_slice(&file_data);
+
+        let png_clone = png.clone();
+        let file_data_clone = file_data.clone();
+        let writer = tokio::spawn(async move {
+            write_frame(&mut tx, &ClipboardFrame::ImagePng(png_clone))
+                .await
+                .unwrap();
+            write_frame(&mut tx, &ClipboardFrame::Ping(42))
+                .await
+                .unwrap();
+            write_frame(&mut tx, &ClipboardFrame::Pong(42))
+                .await
+                .unwrap();
+            write_frame(
+                &mut tx,
+                &ClipboardFrame::FileStart {
+                    transfer_id: 7,
+                    total_size: file_data_clone.len() as u64,
+                    filename: "screenshot.png".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut tx,
+                &ClipboardFrame::FileChunk {
+                    transfer_id: 7,
+                    data: file_data_clone,
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut tx,
+                &ClipboardFrame::FileEnd {
+                    transfer_id: 7,
+                    sha256: file_sha,
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some(ClipboardFrame::ImagePng(png.clone()))
+        );
+        let (w, h, decoded) = decode_png_to_rgba(&png).expect("png decode");
+        assert_eq!((w, h, decoded), (2, 2, rgba));
+
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some(ClipboardFrame::Ping(42))
+        );
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some(ClipboardFrame::Pong(42))
+        );
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some(ClipboardFrame::FileStart {
+                transfer_id: 7,
+                total_size: file_data.len() as u64,
+                filename: "screenshot.png".to_owned(),
+            })
+        );
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some(ClipboardFrame::FileChunk {
+                transfer_id: 7,
+                data: file_data,
+            })
+        );
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some(ClipboardFrame::FileEnd {
+                transfer_id: 7,
+                sha256: file_sha,
+            })
         );
         assert_eq!(read_frame(&mut rx).await.unwrap(), None);
 
@@ -1193,6 +2418,17 @@ mod tests {
         let local_hash = d.should_emit_local("local copy");
         assert!(local_hash.is_some());
         assert_eq!(d.should_emit_local("local copy"), None);
+    }
+
+    #[test]
+    fn sanitize_filename_blocks_traversal() {
+        assert_eq!(sanitize_filename(""), None);
+        assert_eq!(sanitize_filename(".."), None);
+        assert_eq!(sanitize_filename("."), None);
+        assert_eq!(
+            sanitize_filename("/tmp/../../evil/notes.txt"),
+            Some("notes.txt".to_owned())
+        );
     }
 
     #[tokio::test]

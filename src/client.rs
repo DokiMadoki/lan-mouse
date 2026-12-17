@@ -28,6 +28,7 @@ impl ClientManager {
 
     pub fn add_with_config(&self, config_client: ConfigClient) -> ClientHandle {
         let config = ClientConfig {
+            name: config_client.name,
             hostname: config_client.hostname,
             fix_ips: config_client.ips.into_iter().collect(),
             port: config_client.port,
@@ -182,6 +183,13 @@ impl ClientManager {
                 .cloned()
                 .chain(s.dns_ips.iter().cloned())
                 .collect::<HashSet<_>>();
+        }
+    }
+
+    /// update the friendly display name of the given client
+    pub(crate) fn set_name(&self, handle: ClientHandle, name: Option<String>) {
+        if let Some((c, _)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            c.name = name;
         }
     }
 

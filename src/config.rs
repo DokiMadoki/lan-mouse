@@ -66,6 +66,15 @@ struct ConfigToml {
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     clipboard: Option<bool>,
+    clipboard_images: Option<bool>,
+    corner_dead_zone_px: Option<u32>,
+    edge_range_start_pct: Option<u8>,
+    edge_range_end_pct: Option<u8>,
+    screen_lock_enabled: Option<bool>,
+    screen_lock_hotkey: Option<String>,
+    close_to_tray: Option<bool>,
+    start_minimized: Option<bool>,
+    theme: Option<String>,
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
@@ -74,6 +83,7 @@ struct ConfigToml {
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
 struct TomlClient {
+    name: Option<String>,
     hostname: Option<String>,
     host_name: Option<String>,
     ips: Option<Vec<IpAddr>>,
@@ -113,6 +123,10 @@ struct Args {
     /// path to non-default certificate location
     #[arg(long)]
     cert_path: Option<PathBuf>,
+
+    /// launch minimized to system tray (GUI mode)
+    #[arg(long)]
+    minimized: bool,
 
     /// subcommands
     #[command(subcommand)]
@@ -272,6 +286,7 @@ pub struct Config {
 
 pub struct ConfigClient {
     pub ips: HashSet<IpAddr>,
+    pub name: Option<String>,
     pub hostname: Option<String>,
     pub port: u16,
     pub pos: Position,
@@ -285,12 +300,14 @@ impl From<TomlClient> for ConfigClient {
         let active = toml.activate_on_startup.unwrap_or(false);
         let enter_hook = toml.enter_hook;
         let leave_hook = toml.leave_hook;
+        let name = toml.name;
         let hostname = toml.hostname;
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
         let pos = toml.position.unwrap_or_default();
         Self {
             ips,
+            name,
             hostname,
             port,
             pos,
@@ -303,6 +320,7 @@ impl From<TomlClient> for ConfigClient {
 
 impl From<ConfigClient> for TomlClient {
     fn from(client: ConfigClient) -> Self {
+        let name = client.name;
         let hostname = client.hostname;
         let host_name = None;
         let mut ips = client.ips.into_iter().collect::<Vec<_>>();
@@ -318,6 +336,7 @@ impl From<ConfigClient> for TomlClient {
         let enter_hook = client.enter_hook;
         let leave_hook = client.leave_hook;
         Self {
+            name,
             hostname,
             host_name,
             ips,
@@ -507,6 +526,124 @@ impl Config {
             .as_ref()
             .and_then(|c| c.clipboard)
             .unwrap_or(true)
+    }
+
+    /// whether PNG screenshot/image clipboard sync is enabled (default: true)
+    pub fn clipboard_images(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.clipboard_images)
+            .unwrap_or(true)
+    }
+
+    /// corner dead zone in pixels along screen edges (default: 64)
+    pub fn corner_dead_zone_px(&self) -> u32 {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.corner_dead_zone_px)
+            .unwrap_or(64)
+    }
+
+    /// active edge range start percentage (default: 0)
+    pub fn edge_range_start_pct(&self) -> u8 {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.edge_range_start_pct)
+            .unwrap_or(0)
+            .min(100)
+    }
+
+    /// active edge range end percentage (default: 100)
+    pub fn edge_range_end_pct(&self) -> u8 {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.edge_range_end_pct)
+            .unwrap_or(100)
+            .min(100)
+    }
+
+    /// whether screen lock (Game Mode) is enabled (default: false)
+    pub fn screen_lock_enabled(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.screen_lock_enabled)
+            .unwrap_or(false)
+    }
+
+    /// optional screen lock hotkey preset name
+    pub fn screen_lock_hotkey(&self) -> Option<String> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.screen_lock_hotkey.clone())
+    }
+
+    /// whether closing the GUI hides to the Windows tray instead of quitting (default: true)
+    pub fn close_to_tray(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.close_to_tray)
+            .unwrap_or(true)
+    }
+
+    /// whether GUI should start minimized to tray (CLI --minimized or config)
+    pub fn start_minimized(&self) -> bool {
+        self.args.minimized
+            || self
+                .config_toml
+                .as_ref()
+                .and_then(|c| c.start_minimized)
+                .unwrap_or(false)
+    }
+
+    /// whether --minimized was passed on the command line
+    pub fn minimized_flag(&self) -> bool {
+        self.args.minimized
+    }
+
+    pub fn set_clipboard(&mut self, enabled: bool) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .clipboard = Some(enabled);
+    }
+
+    pub fn set_clipboard_images(&mut self, enabled: bool) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .clipboard_images = Some(enabled);
+    }
+
+    pub fn set_edge_config(&mut self, dead_zone_px: u32, start_pct: u8, end_pct: u8) {
+        let cfg = self.config_toml.get_or_insert_with(Default::default);
+        cfg.corner_dead_zone_px = Some(dead_zone_px);
+        cfg.edge_range_start_pct = Some(start_pct.min(100));
+        cfg.edge_range_end_pct = Some(end_pct.min(100));
+    }
+
+    pub fn set_screen_lock(&mut self, locked: bool) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .screen_lock_enabled = Some(locked);
+    }
+
+    pub fn set_screen_lock_hotkey(&mut self, hotkey: Option<String>) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .screen_lock_hotkey = hotkey;
+    }
+
+    pub fn set_tray_prefs(&mut self, close_to_tray: bool, start_minimized: bool) {
+        let cfg = self.config_toml.get_or_insert_with(Default::default);
+        cfg.close_to_tray = Some(close_to_tray);
+        cfg.start_minimized = Some(start_minimized);
+    }
+
+    /// optional GUI color theme preset
+    pub fn theme(&self) -> Option<String> {
+        self.config_toml.as_ref().and_then(|c| c.theme.clone())
+    }
+
+    pub fn set_theme(&mut self, theme: Option<String>) {
+        self.config_toml.get_or_insert_with(Default::default).theme = theme;
     }
 
     /// set configured clients

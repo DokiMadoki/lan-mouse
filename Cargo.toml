@@ -6,6 +6,7 @@ members = [
     "lan-mouse-ipc",
     "lan-mouse-cli",
     "lan-mouse-gtk",
+    "lan-mouse-gui",
     "lan-mouse-proto",
 ]
 
@@ -32,6 +33,7 @@ input-emulation = { path = "input-emulation", version = "0.4.0", default-feature
 input-capture = { path = "input-capture", version = "0.4.0", default-features = false }
 lan-mouse-cli = { path = "lan-mouse-cli", version = "0.3.0" }
 lan-mouse-gtk = { path = "lan-mouse-gtk", version = "0.3.0", optional = true }
+lan-mouse-gui = { path = "lan-mouse-gui", version = "0.3.0", optional = true }
 lan-mouse-ipc = { path = "lan-mouse-ipc", version = "0.3.0" }
 lan-mouse-proto = { path = "lan-mouse-proto", version = "0.3.0" }
 shadow-rs = { version = "1.2.0", features = ["metadata"] }
@@ -69,7 +71,8 @@ rcgen = "0.13.1"
 sha2 = "0.10.8"
 notify = "8.2.0"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-arboard = { version = "3.4", default-features = false }
+arboard = { version = "3.4", default-features = false, features = ["image-data"] }
+png = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.148"
@@ -78,14 +81,14 @@ libc = "0.2.148"
 arboard = { version = "3.4", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61.2", features = ["Win32_System_DataExchange"] }
+windows = { version = "0.61.2", features = ["Win32_System_Console", "Win32_System_DataExchange"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [features]
 default = [
-    "gtk",
+    "gui",
     "layer_shell_capture",
     "x11_capture",
     "libei_capture",
@@ -94,6 +97,7 @@ default = [
     "rdp_emulation",
     "x11_emulation",
 ]
+gui = ["dep:lan-mouse-gui"]
 gtk = ["dep:lan-mouse-gtk"]
 layer_shell_capture = ["input-capture/layer_shell"]
 x11_capture = ["input-capture/x11"]

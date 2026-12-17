@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::ptr::addr_of_mut;
 
 use std::default::Default;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
@@ -31,7 +31,12 @@ use input_event::{
     scancode::{self, Linux},
 };
 
-use super::{CaptureEvent, Position, display_util};
+use super::{CaptureEvent, EdgeConfig, Position, display_util};
+
+static EDGE_DEAD_ZONE_PX: AtomicU32 = AtomicU32::new(64);
+static EDGE_RANGE_START_PCT: AtomicU8 = AtomicU8::new(0);
+static EDGE_RANGE_END_PCT: AtomicU8 = AtomicU8::new(100);
+static SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -60,6 +65,16 @@ impl EventThread {
 
     pub(crate) fn destroy(&self, pos: Position) {
         self.client_update(ClientUpdate::Destroy(pos));
+    }
+
+    pub(crate) fn set_edge_config(&self, cfg: EdgeConfig) {
+        EDGE_DEAD_ZONE_PX.store(cfg.dead_zone_px, Ordering::Relaxed);
+        EDGE_RANGE_START_PCT.store(cfg.range_start_pct, Ordering::Relaxed);
+        EDGE_RANGE_END_PCT.store(cfg.range_end_pct, Ordering::Relaxed);
+        SCREEN_LOCKED.store(cfg.locked, Ordering::Relaxed);
+        if cfg.locked {
+            self.release_capture();
+        }
     }
 
     fn exit(&self) {
@@ -274,10 +289,25 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    /* screen lock (Game Mode) prevents accidental edge triggers */
+    if SCREEN_LOCKED.load(Ordering::Relaxed) {
+        return false;
+    }
+
     /* check if a client was activated */
+    let dead_zone_px = EDGE_DEAD_ZONE_PX.load(Ordering::Relaxed);
+    let range_start_pct = EDGE_RANGE_START_PCT.load(Ordering::Relaxed);
+    let range_end_pct = EDGE_RANGE_END_PCT.load(Ordering::Relaxed);
     let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
         update_display_regions(displays, generation);
-        display_util::entered_barrier(prev_pos, curr_pos, displays)
+        display_util::entered_barrier_with_config(
+            prev_pos,
+            curr_pos,
+            displays,
+            dead_zone_px,
+            range_start_pct,
+            range_end_pct,
+        )
     });
 
     let Some(pos) = entered else {

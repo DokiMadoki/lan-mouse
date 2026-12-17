@@ -130,6 +130,9 @@ impl TryFrom<&str> for Position {
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
+    /// friendly display name for this peer computer (e.g. "Arch Linux")
+    #[serde(default)]
+    pub name: Option<String>,
     /// hostname of this client
     pub hostname: Option<String>,
     /// fix ips, determined by the user
@@ -147,6 +150,7 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
+            name: None,
             port: DEFAULT_PORT,
             hostname: Default::default(),
             fix_ips: Default::default(),
@@ -226,6 +230,47 @@ pub enum FrontendEvent {
     IncomingDisconnected(SocketAddr),
     /// failed connection attempt (approval for fingerprint required)
     ConnectionAttempt { fingerprint: String },
+    /// screen lock state changed
+    ScreenLockChanged(bool),
+    /// edge dead-zone & range alignment updated
+    EdgeConfigChanged {
+        dead_zone_px: u32,
+        range_start_pct: u8,
+        range_end_pct: u8,
+    },
+    /// clipboard sync settings updated
+    ClipboardConfigChanged { enabled: bool, images_enabled: bool },
+    /// mTLS clipboard/transfer channel status for a peer IP
+    PeerChannelStatus {
+        ip: IpAddr,
+        connected: bool,
+        rtt_ms: Option<u32>,
+    },
+    /// clipboard sync activity notification
+    ClipboardActivity {
+        kind: String,
+        direction: String,
+        bytes: usize,
+        peer_ip: Option<IpAddr>,
+    },
+    /// file transfer progress or completion notification
+    FileTransferStatus {
+        filename: String,
+        bytes_done: u64,
+        total_bytes: u64,
+        direction: String,
+        peer_ip: IpAddr,
+        completed: bool,
+        error: Option<String>,
+    },
+    /// GUI tray, theme & hotkey preferences updated
+    UiPrefsChanged {
+        close_to_tray: bool,
+        start_minimized: bool,
+        screen_lock_hotkey: Option<String>,
+        #[serde(default)]
+        theme: Option<String>,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -242,6 +287,8 @@ pub enum FrontendRequest {
     Enumerate(),
     /// resolve dns
     ResolveDns(ClientHandle),
+    /// update friendly computer name
+    UpdateName(ClientHandle, Option<String>),
     /// update hostname
     UpdateHostname(ClientHandle, Option<String>),
     /// update port
@@ -266,6 +313,31 @@ pub enum FrontendRequest {
     UpdateLeaveHook(u64, Option<String>),
     /// save config file
     SaveConfiguration,
+    /// toggle screen lock (Game Mode)
+    SetScreenLock(bool),
+    /// update corner dead zone and vertical/horizontal edge range
+    SetEdgeConfig {
+        dead_zone_px: u32,
+        range_start_pct: u8,
+        range_end_pct: u8,
+    },
+    /// update clipboard sync settings
+    SetClipboardConfig { enabled: bool, images_enabled: bool },
+    /// send a file over the encrypted mTLS channel
+    SendFile {
+        peer_ip: Option<IpAddr>,
+        path: String,
+    },
+    /// manually release active input capture
+    ReleaseCapture,
+    /// persist GUI tray, theme & hotkey preferences in config.toml
+    SetUiPrefs {
+        close_to_tray: bool,
+        start_minimized: bool,
+        screen_lock_hotkey: Option<String>,
+        #[serde(default)]
+        theme: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

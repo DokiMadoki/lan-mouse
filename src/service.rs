@@ -1,7 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
-    clipboard::ClipboardService,
+    clipboard::{ClipboardService, ClipboardServiceEvent},
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
@@ -10,6 +10,7 @@ use crate::{
     listen::{LanMouseListener, ListenerCreationError},
 };
 use futures::StreamExt;
+use input_capture::EdgeConfig;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, Position, Status,
@@ -19,10 +20,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, RwLock},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -70,6 +73,9 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    edge_config: EdgeConfig,
+    clipboard_enabled: bool,
+    clipboard_images_enabled: bool,
 }
 
 #[derive(Debug)]
@@ -99,9 +105,18 @@ impl Service {
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
 
+        let edge_config = EdgeConfig {
+            dead_zone_px: config.corner_dead_zone_px(),
+            range_start_pct: config.edge_range_start_pct(),
+            range_end_pct: config.edge_range_end_pct(),
+            locked: config.screen_lock_enabled(),
+        };
+        let clipboard_enabled = config.clipboard();
+        let clipboard_images_enabled = config.clipboard_images();
+
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
-        let capture = Capture::new(capture_backend, conn, config.release_bind());
+        let capture = Capture::new(capture_backend, conn, config.release_bind(), edge_config);
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
 
@@ -110,7 +125,8 @@ impl Service {
 
         // create clipboard sync service
         let clipboard = ClipboardService::new(
-            config.clipboard(),
+            clipboard_enabled,
+            clipboard_images_enabled,
             config.port(),
             cert.clone(),
             authorized_keys.clone(),
@@ -136,11 +152,21 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
+            edge_config,
+            clipboard_enabled,
+            clipboard_images_enabled,
         };
         Ok(service)
     }
 
     pub async fn run(&mut self) -> Result<(), ServiceError> {
+        self.run_with_shutdown(CancellationToken::new()).await
+    }
+
+    pub async fn run_with_shutdown(
+        &mut self,
+        shutdown: CancellationToken,
+    ) -> Result<(), ServiceError> {
         let active = self.client_manager.active_clients();
         for handle in active.iter() {
             // small hack: `activate_client()` checks, if the client
@@ -160,7 +186,9 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
+                event = self.clipboard.event() => self.handle_clipboard_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
+                _ = shutdown.cancelled() => break,
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
         }
@@ -208,6 +236,10 @@ impl Service {
                 self.update_fix_ips(handle, fix_ips);
                 self.save_config();
             }
+            FrontendRequest::UpdateName(handle, name) => {
+                self.update_name(handle, name);
+                self.save_config();
+            }
             FrontendRequest::UpdateHostname(handle, host) => {
                 self.update_hostname(handle, host);
                 self.save_config();
@@ -233,6 +265,80 @@ impl Service {
                 self.update_leave_hook(handle, leave_hook)
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
+            FrontendRequest::SetScreenLock(locked) => {
+                self.edge_config.locked = locked;
+                self.capture.set_edge_config(self.edge_config);
+                self.config.set_screen_lock(locked);
+                self.save_config();
+                log::info!(
+                    "screen lock {}",
+                    if locked {
+                        "ENABLED (Game Mode)"
+                    } else {
+                        "DISABLED"
+                    }
+                );
+                self.notify_frontend(FrontendEvent::ScreenLockChanged(locked));
+            }
+            FrontendRequest::SetEdgeConfig {
+                dead_zone_px,
+                range_start_pct,
+                range_end_pct,
+            } => {
+                let start = range_start_pct.min(100);
+                let end = range_end_pct.min(100).max(start);
+                self.edge_config.dead_zone_px = dead_zone_px;
+                self.edge_config.range_start_pct = start;
+                self.edge_config.range_end_pct = end;
+                self.capture.set_edge_config(self.edge_config);
+                self.config.set_edge_config(dead_zone_px, start, end);
+                self.save_config();
+                self.notify_frontend(FrontendEvent::EdgeConfigChanged {
+                    dead_zone_px,
+                    range_start_pct: start,
+                    range_end_pct: end,
+                });
+            }
+            FrontendRequest::SetClipboardConfig {
+                enabled,
+                images_enabled,
+            } => {
+                self.clipboard_enabled = enabled;
+                self.clipboard_images_enabled = images_enabled;
+                self.clipboard.set_config(enabled, images_enabled);
+                self.config.set_clipboard(enabled);
+                self.config.set_clipboard_images(images_enabled);
+                self.save_config();
+                self.notify_frontend(FrontendEvent::ClipboardConfigChanged {
+                    enabled,
+                    images_enabled,
+                });
+            }
+            FrontendRequest::SendFile { peer_ip, path } => {
+                log::info!("queueing LAN file transfer: {path}");
+                self.clipboard.send_file(peer_ip, PathBuf::from(path));
+            }
+            FrontendRequest::ReleaseCapture => {
+                self.capture.release();
+            }
+            FrontendRequest::SetUiPrefs {
+                close_to_tray,
+                start_minimized,
+                screen_lock_hotkey,
+                theme,
+            } => {
+                self.config.set_tray_prefs(close_to_tray, start_minimized);
+                self.config
+                    .set_screen_lock_hotkey(screen_lock_hotkey.clone());
+                self.config.set_theme(theme.clone());
+                self.save_config();
+                self.notify_frontend(FrontendEvent::UiPrefsChanged {
+                    close_to_tray,
+                    start_minimized,
+                    screen_lock_hotkey,
+                    theme,
+                });
+            }
         }
     }
 
@@ -242,6 +348,7 @@ impl Service {
             .into_iter()
             .map(|(c, s)| ConfigClient {
                 ips: HashSet::from_iter(c.fix_ips),
+                name: c.name,
                 hostname: c.hostname,
                 port: c.port,
                 pos: c.pos,
@@ -274,12 +381,71 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        self.edge_config = EdgeConfig {
+            dead_zone_px: self.config.corner_dead_zone_px(),
+            range_start_pct: self.config.edge_range_start_pct(),
+            range_end_pct: self.config.edge_range_end_pct(),
+            locked: self.config.screen_lock_enabled(),
+        };
+        self.capture.set_edge_config(self.edge_config);
+        self.clipboard_enabled = self.config.clipboard();
+        self.clipboard_images_enabled = self.config.clipboard_images();
+        self.clipboard
+            .set_config(self.clipboard_enabled, self.clipboard_images_enabled);
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
         self.sync_frontend();
+    }
+
+    fn handle_clipboard_event(&mut self, event: ClipboardServiceEvent) {
+        match event {
+            ClipboardServiceEvent::PeerChannelStatus {
+                ip,
+                connected,
+                rtt_ms,
+            } => {
+                self.notify_frontend(FrontendEvent::PeerChannelStatus {
+                    ip,
+                    connected,
+                    rtt_ms,
+                });
+            }
+            ClipboardServiceEvent::ClipboardActivity {
+                kind,
+                direction,
+                bytes,
+                peer_ip,
+            } => {
+                self.notify_frontend(FrontendEvent::ClipboardActivity {
+                    kind,
+                    direction,
+                    bytes,
+                    peer_ip,
+                });
+            }
+            ClipboardServiceEvent::FileTransferStatus {
+                filename,
+                bytes_done,
+                total_bytes,
+                direction,
+                peer_ip,
+                completed,
+                error,
+            } => {
+                self.notify_frontend(FrontendEvent::FileTransferStatus {
+                    filename,
+                    bytes_done,
+                    total_bytes,
+                    direction,
+                    peer_ip,
+                    completed,
+                    error,
+                });
+            }
+        }
     }
 
     async fn handle_frontend_pending(&mut self) {
@@ -416,6 +582,22 @@ impl Service {
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_frontend(FrontendEvent::ScreenLockChanged(self.edge_config.locked));
+        self.notify_frontend(FrontendEvent::EdgeConfigChanged {
+            dead_zone_px: self.edge_config.dead_zone_px,
+            range_start_pct: self.edge_config.range_start_pct,
+            range_end_pct: self.edge_config.range_end_pct,
+        });
+        self.notify_frontend(FrontendEvent::ClipboardConfigChanged {
+            enabled: self.clipboard_enabled,
+            images_enabled: self.clipboard_images_enabled,
+        });
+        self.notify_frontend(FrontendEvent::UiPrefsChanged {
+            close_to_tray: self.config.close_to_tray(),
+            start_minimized: self.config.start_minimized(),
+            screen_lock_hotkey: self.config.screen_lock_hotkey(),
+            theme: self.config.theme(),
+        });
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
@@ -485,12 +667,44 @@ impl Service {
         self.authorized_keys.write().expect("lock").insert(fp, desc);
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_frontend(FrontendEvent::ScreenLockChanged(self.edge_config.locked));
+        self.notify_frontend(FrontendEvent::EdgeConfigChanged {
+            dead_zone_px: self.edge_config.dead_zone_px,
+            range_start_pct: self.edge_config.range_start_pct,
+            range_end_pct: self.edge_config.range_end_pct,
+        });
+        self.notify_frontend(FrontendEvent::ClipboardConfigChanged {
+            enabled: self.clipboard_enabled,
+            images_enabled: self.clipboard_images_enabled,
+        });
+        self.notify_frontend(FrontendEvent::UiPrefsChanged {
+            close_to_tray: self.config.close_to_tray(),
+            start_minimized: self.config.start_minimized(),
+            screen_lock_hotkey: self.config.screen_lock_hotkey(),
+            theme: self.config.theme(),
+        });
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
         self.authorized_keys.write().expect("lock").remove(&fp);
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_frontend(FrontendEvent::ScreenLockChanged(self.edge_config.locked));
+        self.notify_frontend(FrontendEvent::EdgeConfigChanged {
+            dead_zone_px: self.edge_config.dead_zone_px,
+            range_start_pct: self.edge_config.range_start_pct,
+            range_end_pct: self.edge_config.range_end_pct,
+        });
+        self.notify_frontend(FrontendEvent::ClipboardConfigChanged {
+            enabled: self.clipboard_enabled,
+            images_enabled: self.clipboard_images_enabled,
+        });
+        self.notify_frontend(FrontendEvent::UiPrefsChanged {
+            close_to_tray: self.config.close_to_tray(),
+            start_minimized: self.config.start_minimized(),
+            screen_lock_hotkey: self.config.screen_lock_hotkey(),
+            theme: self.config.theme(),
+        });
     }
 
     fn enumerate(&mut self) {
@@ -570,6 +784,11 @@ impl Service {
 
     fn update_fix_ips(&mut self, handle: ClientHandle, fix_ips: Vec<IpAddr>) {
         self.client_manager.set_fix_ips(handle, fix_ips);
+        self.broadcast_client(handle);
+    }
+
+    fn update_name(&mut self, handle: ClientHandle, name: Option<String>) {
+        self.client_manager.set_name(handle, name);
         self.broadcast_client(handle);
     }
 

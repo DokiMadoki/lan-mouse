@@ -116,6 +116,25 @@ impl Display for Backend {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeConfig {
+    pub dead_zone_px: u32,
+    pub range_start_pct: u8,
+    pub range_end_pct: u8,
+    pub locked: bool,
+}
+
+impl Default for EdgeConfig {
+    fn default() -> Self {
+        Self {
+            dead_zone_px: 64,
+            range_start_pct: 0,
+            range_end_pct: 100,
+            locked: false,
+        }
+    }
+}
+
 pub struct InputCapture {
     /// capture backend
     capture: Box<dyn Capture>,
@@ -187,6 +206,11 @@ impl InputCapture {
     /// destroy the input capture
     pub async fn terminate(&mut self) -> Result<(), CaptureError> {
         self.capture.terminate().await
+    }
+
+    /// update edge dead-zone, active edge range, and screen-lock settings
+    pub fn set_edge_config(&mut self, cfg: EdgeConfig) {
+        self.capture.set_edge_config(cfg);
     }
 
     /// creates a new [`InputCapture`]
@@ -289,6 +313,9 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
+
+    /// update edge dead-zone, active edge range, and screen-lock settings
+    fn set_edge_config(&mut self, _cfg: EdgeConfig) {}
 }
 
 async fn create_backend(

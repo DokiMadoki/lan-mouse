@@ -6,7 +6,8 @@ use std::{
 
 use futures::StreamExt;
 use input_capture::{
-    CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    CaptureError, CaptureEvent, CaptureHandle, EdgeConfig, InputCapture, InputCaptureError,
+    Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
@@ -68,6 +69,8 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    /// update edge dead-zone, range, and screen-lock config
+    SetEdgeConfig(EdgeConfig),
 }
 
 impl Capture {
@@ -75,6 +78,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        edge_config: EdgeConfig,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -85,6 +89,7 @@ impl Capture {
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
             conn,
+            edge_config,
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
@@ -144,6 +149,10 @@ impl Capture {
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
+
+    pub(crate) fn set_edge_config(&self, cfg: EdgeConfig) {
+        let _ = self.request_tx.send(CaptureRequest::SetEdgeConfig(cfg));
+    }
 }
 
 /// debounce a statement `$st`, i.e. the statement is executed only if the
@@ -169,6 +178,7 @@ struct CaptureTask {
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     conn: LanMouseConnection,
+    edge_config: EdgeConfig,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
@@ -221,6 +231,9 @@ impl CaptureTask {
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
+                        CaptureRequest::SetEdgeConfig(cfg) => {
+                            self.edge_config = cfg;
+                        }
                     },
                     _ = self.cancellation_token.cancelled() => return,
                 }
@@ -234,6 +247,7 @@ impl CaptureTask {
             r = InputCapture::new(self.backend) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
+        capture.set_edge_config(self.edge_config);
 
         let _capture_guard = DropGuard::new(
             self.event_tx.clone(),
@@ -324,6 +338,13 @@ impl CaptureTask {
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
+                    CaptureRequest::SetEdgeConfig(cfg) => {
+                        self.edge_config = cfg;
+                        capture.set_edge_config(cfg);
+                        if cfg.locked && self.active_client.is_some() {
+                            self.release_capture(capture).await?;
+                        }
+                    }
                 },
                 _ = self.cancellation_token.cancelled() => break,
             }
@@ -359,6 +380,12 @@ impl CaptureTask {
                 capture.release().await?;
             }
             // we dont care about events from incoming handles except for releasing the capture
+            return Ok(());
+        }
+
+        // cross-platform safeguard: if screen lock is active, reject outgoing barrier entry
+        if self.edge_config.locked && event == CaptureEvent::Begin {
+            capture.release().await?;
             return Ok(());
         }
 
