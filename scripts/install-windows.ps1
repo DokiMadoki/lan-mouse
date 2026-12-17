@@ -7,8 +7,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$BundledExe = Join-Path $PSScriptRoot 'lan-mouse.exe'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$SourceExe = Join-Path $RepoRoot 'target\release\lan-mouse.exe'
+$RepoExe = Join-Path $RepoRoot 'target\release\lan-mouse.exe'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\LanMouse'
 $TargetExe = Join-Path $InstallDir 'lan-mouse.exe'
 $UninstallScriptSrc = Join-Path $PSScriptRoot 'uninstall-windows.ps1'
@@ -19,16 +20,21 @@ $LegacyStartupShortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Pr
 $UninstallRegKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LanMouse'
 $RunRegKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
-if ($Build -or -not (Test-Path $SourceExe)) {
-    Write-Host "Building release binary..." -ForegroundColor Cyan
-    Push-Location $RepoRoot
-    try {
-        cargo build --release
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed with exit code $LASTEXITCODE"
+if (-not $Build -and (Test-Path $BundledExe)) {
+    $SourceExe = $BundledExe
+} else {
+    $SourceExe = $RepoExe
+    if ($Build -or -not (Test-Path $SourceExe)) {
+        Write-Host "Building release binary..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            cargo build --release
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build --release failed with exit code $LASTEXITCODE"
+            }
+        } finally {
+            Pop-Location
         }
-    } finally {
-        Pop-Location
     }
 }
 
