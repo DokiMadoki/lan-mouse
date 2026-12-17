@@ -10,7 +10,7 @@ use lan_mouse::{
     service::{Service, ServiceError},
 };
 use lan_mouse_cli::CliError;
-#[cfg(feature = "gtk")]
+#[cfg(all(not(feature = "gui"), feature = "gtk"))]
 use lan_mouse_gtk::GtkError;
 #[cfg(feature = "gui")]
 use lan_mouse_gui::{GuiError, GuiOptions, LogBuffer};
@@ -40,7 +40,7 @@ enum LanMouseError {
     Capture(#[from] InputCaptureError),
     #[error(transparent)]
     Emulation(#[from] InputEmulationError),
-    #[cfg(feature = "gtk")]
+    #[cfg(all(not(feature = "gui"), feature = "gtk"))]
     #[error(transparent)]
     Gtk(#[from] GtkError),
     #[cfg(feature = "gui")]

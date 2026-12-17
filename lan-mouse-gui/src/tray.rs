@@ -1,5 +1,6 @@
 // Tray icon & Windows startup integration
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub enum TrayAction {
     Open,
