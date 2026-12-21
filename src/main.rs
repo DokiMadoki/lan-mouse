@@ -161,6 +161,11 @@ fn run() -> Result<(), LanMouseError> {
 
                 let shutdown = CancellationToken::new();
                 let service_thread = if lan_mouse_ipc::is_service_running() {
+                    #[cfg(windows)]
+                    if !config.minimized_flag() && lan_mouse_gui::signal_existing_instance() {
+                        log::info!("existing lan-mouse instance brought to foreground");
+                        return Ok(());
+                    }
                     log::info!("daemon already running, connecting to existing instance");
                     drop(config);
                     None

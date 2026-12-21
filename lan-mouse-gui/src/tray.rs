@@ -74,12 +74,13 @@ mod win {
         },
         thread,
     };
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
         UnregisterHotKey, VK_F12, VK_PAUSE, VK_SCROLL,
@@ -89,19 +90,23 @@ mod win {
         Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
-        LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassW, SetForegroundWindow, SetMenuDefaultItem, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+        AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos,
+        GetMessageW, GetWindowTextW, GetWindowThreadProcessId, HICON, IMAGE_ICON, IsIconic,
+        IsWindow, LR_DEFAULTCOLOR, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+        MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE,
+        WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WM_USER, WNDCLASSW,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::{BOOL, PCWSTR, w};
 
     const WM_TRAY_ICON: u32 = WM_USER + 42;
     const WM_APP_UPDATE_LOCK: u32 = WM_USER + 43;
     const WM_APP_SET_HOTKEY: u32 = WM_USER + 44;
     const WM_APP_QUIT: u32 = WM_USER + 45;
+    const WM_APP_OPEN: u32 = WM_USER + 46;
 
     const MENU_OPEN: usize = 1001;
     const MENU_TOGGLE_LOCK: usize = 1002;
@@ -111,6 +116,105 @@ mod win {
     static SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
     static TRAY_TX: Mutex<Option<Sender<TrayAction>>> = Mutex::new(None);
     static REPAINT_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+    static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static WM_TASKBAR_CREATED: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+
+    pub fn set_main_hwnd(hwnd: isize) {
+        if hwnd != 0 {
+            MAIN_HWND.store(hwnd, Ordering::Relaxed);
+        }
+    }
+
+    pub fn signal_existing_instance() -> bool {
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let found = &mut *(lparam.0 as *mut HWND);
+            let mut buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut buf);
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&buf[..len as usize]);
+                if cls == "LanMouseTrayWindowClass" {
+                    *found = hwnd;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        unsafe {
+            let mut found = HWND::default();
+            let _ = EnumWindows(
+                Some(enum_proc),
+                LPARAM(&mut found as *mut HWND as isize),
+            );
+            if found.0.is_null() {
+                return false;
+            }
+            PostMessageW(Some(found), WM_APP_OPEN, WPARAM(0), LPARAM(0)).is_ok()
+        }
+    }
+
+    fn find_main_window_for_current_pid() -> Option<HWND> {
+        struct SearchState {
+            pid: u32,
+            found: HWND,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = &mut *(lparam.0 as *mut SearchState);
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            if win_pid == state.pid {
+                let mut buf = [0u16; 64];
+                let len = GetWindowTextW(hwnd, &mut buf);
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    if title == "Lan Mouse" {
+                        state.found = hwnd;
+                        return BOOL(0);
+                    }
+                }
+            }
+            BOOL(1)
+        }
+
+        unsafe {
+            let mut state = SearchState {
+                pid: GetCurrentProcessId(),
+                found: HWND::default(),
+            };
+            let _ = EnumWindows(
+                Some(enum_proc),
+                LPARAM(&mut state as *mut SearchState as isize),
+            );
+            if state.found.0.is_null() {
+                None
+            } else {
+                Some(state.found)
+            }
+        }
+    }
+
+    fn show_main_window() {
+        unsafe {
+            let mut hwnd = HWND(MAIN_HWND.load(Ordering::Relaxed) as *mut _);
+            if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+                if let Some(found) = find_main_window_for_current_pid() {
+                    hwnd = found;
+                    MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+                } else {
+                    return;
+                }
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 
     pub struct TrayController {
         hwnd: isize,
@@ -323,8 +427,13 @@ mod win {
             TRAY_ICON_HANDLE = hicon.0 as isize;
 
             if !hwnd.0.is_null() {
+                let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+                WM_TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
+
                 let nid = build_nid(hwnd, hicon, SCREEN_LOCKED.load(Ordering::Relaxed));
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                    log::warn!("Shell_NotifyIconW(NIM_ADD) failed");
+                }
                 apply_hotkey(hwnd, initial_hotkey);
             }
 
@@ -358,6 +467,7 @@ mod win {
             WM_TRAY_ICON => {
                 let mouse_msg = lparam.0 as u32;
                 if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                    show_main_window();
                     emit_action(TrayAction::Open);
                 } else if mouse_msg == WM_RBUTTONUP {
                     show_context_menu(hwnd);
@@ -367,11 +477,19 @@ mod win {
             WM_COMMAND => {
                 let cmd = wparam.0 & 0xffff;
                 match cmd {
-                    MENU_OPEN => emit_action(TrayAction::Open),
+                    MENU_OPEN => {
+                        show_main_window();
+                        emit_action(TrayAction::Open);
+                    }
                     MENU_TOGGLE_LOCK => emit_action(TrayAction::ToggleScreenLock),
                     MENU_QUIT => emit_action(TrayAction::Quit),
                     _ => {}
                 }
+                LRESULT(0)
+            }
+            WM_APP_OPEN => {
+                show_main_window();
+                emit_action(TrayAction::Open);
                 LRESULT(0)
             }
             WM_HOTKEY => {
@@ -399,7 +517,16 @@ mod win {
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+                if tb_msg != 0 && msg == tb_msg {
+                    let hicon = HICON(TRAY_ICON_HANDLE as *mut _);
+                    let nid = build_nid(hwnd, hicon, SCREEN_LOCKED.load(Ordering::Relaxed));
+                    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 
@@ -435,10 +562,11 @@ mod win {
             hwnd,
             None,
         );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
     }
 
-    const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\CurrentVersion\\Run");
+    const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     const VALUE_NAME: PCWSTR = w!("LanMouse");
 
     pub fn is_autostart_enabled() -> bool {
@@ -472,9 +600,14 @@ mod win {
                     .ok()
                     .map_err(|e| format!("RegSetValueExW failed: {e}"))
             } else {
-                RegDeleteValueW(hkey, VALUE_NAME)
-                    .ok()
-                    .map_err(|e| format!("RegDeleteValueW failed: {e}"))
+                let status = RegDeleteValueW(hkey, VALUE_NAME);
+                if status == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    status
+                        .ok()
+                        .map_err(|e| format!("RegDeleteValueW failed: {e}"))
+                }
             };
             let _ = RegCloseKey(hkey);
             res
@@ -504,6 +637,10 @@ mod non_win {
         pub fn set_hotkey(&self, _preset: HotkeyPreset) {}
     }
 
+    pub fn signal_existing_instance() -> bool {
+        false
+    }
+
     pub fn is_autostart_enabled() -> bool {
         false
     }
@@ -514,7 +651,12 @@ mod non_win {
 }
 
 #[cfg(windows)]
-pub use win::{TrayController, is_autostart_enabled, set_autostart_enabled};
+pub use win::{
+    TrayController, is_autostart_enabled, set_autostart_enabled, set_main_hwnd,
+    signal_existing_instance,
+};
 
 #[cfg(not(windows))]
-pub use non_win::{TrayController, is_autostart_enabled, set_autostart_enabled};
+pub use non_win::{
+    TrayController, is_autostart_enabled, set_autostart_enabled, signal_existing_instance,
+};

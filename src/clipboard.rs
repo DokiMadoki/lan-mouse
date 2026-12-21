@@ -479,13 +479,198 @@ fn encode_rgba_to_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8
         writer.write_image_data(rgba).ok()?;
     }
     if out.len() > MAX_IMAGE_BYTES {
-        log::debug!(
-            "skipping oversized PNG clipboard image ({} bytes)",
-            out.len()
+        log::warn!(
+            "skipping oversized PNG clipboard image ({} bytes > {} byte limit)",
+            out.len(),
+            MAX_IMAGE_BYTES
         );
         return None;
     }
     Some(out)
+}
+
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
+    Some(i32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn extract_masked_u8(val: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (val & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else {
+        ((raw as u64 * 255 + (max_val as u64 / 2)) / max_val as u64).min(255) as u8
+    }
+}
+
+/// Decodes Windows `CF_DIB` / `CF_DIBV4` / `CF_DIBV5` memory into tightly-packed RGBA8 pixels.
+fn decode_dib_to_rgba(dib: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+    const MAX_DIM: usize = 16_384;
+
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = read_u32_le(dib, 0)? as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return None;
+    }
+    let width_i = read_i32_le(dib, 4)?;
+    let height_i = read_i32_le(dib, 8)?;
+    let planes = read_u16_le(dib, 12)?;
+    let bit_count = read_u16_le(dib, 14)?;
+    let compression = read_u32_le(dib, 16)?;
+    let clr_used = read_u32_le(dib, 32)? as usize;
+
+    if planes != 1 || width_i <= 0 || height_i == 0 {
+        return None;
+    }
+    let width = width_i as usize;
+    let top_down = height_i < 0;
+    let height = height_i.unsigned_abs() as usize;
+    if width > MAX_DIM || height > MAX_DIM {
+        return None;
+    }
+    if compression != BI_RGB && compression != BI_BITFIELDS {
+        return None;
+    }
+
+    let (r_mask, g_mask, b_mask, a_mask, masks_len) = if compression == BI_BITFIELDS {
+        if header_size == 40 {
+            if dib.len() < 52 {
+                return None;
+            }
+            (
+                read_u32_le(dib, 40)?,
+                read_u32_le(dib, 44)?,
+                read_u32_le(dib, 48)?,
+                0u32,
+                12usize,
+            )
+        } else if header_size >= 56 {
+            (
+                read_u32_le(dib, 40)?,
+                read_u32_le(dib, 44)?,
+                read_u32_le(dib, 48)?,
+                read_u32_le(dib, 52)?,
+                0usize,
+            )
+        } else {
+            return None;
+        }
+    } else if header_size >= 56 && bit_count == 32 {
+        let rm = read_u32_le(dib, 40)?;
+        let gm = read_u32_le(dib, 44)?;
+        let bm = read_u32_le(dib, 48)?;
+        let am = read_u32_le(dib, 52)?;
+        if rm != 0 || gm != 0 || bm != 0 {
+            (rm, gm, bm, am, 0usize)
+        } else {
+            (0x00ff_0000, 0x0000_ff00, 0x0000_00ff, am, 0usize)
+        }
+    } else {
+        (0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x0000_0000, 0usize)
+    };
+
+    let palette_bytes = if header_size == 40 && compression == BI_BITFIELDS {
+        0
+    } else {
+        clr_used.saturating_mul(4)
+    };
+    let pixel_offset = header_size
+        .checked_add(masks_len)?
+        .checked_add(palette_bytes)?;
+    let pixels = dib.get(pixel_offset..)?;
+
+    let out_len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+
+    match bit_count {
+        32 => {
+            let stride = width.checked_mul(4)?;
+            let needed = stride.checked_mul(height)?;
+            if pixels.len() < needed {
+                return None;
+            }
+            let mut any_nonzero_alpha = false;
+            for dst_y in 0..height {
+                let src_y = if top_down { dst_y } else { height - 1 - dst_y };
+                let src_row = &pixels[src_y * stride..(src_y + 1) * stride];
+                let dst_row = &mut out[dst_y * width * 4..(dst_y + 1) * width * 4];
+                for x in 0..width {
+                    let s = &src_row[x * 4..x * 4 + 4];
+                    let d = &mut dst_row[x * 4..x * 4 + 4];
+                    if compression == BI_RGB && a_mask == 0 {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                        any_nonzero_alpha = true;
+                    } else {
+                        let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                        d[0] = extract_masked_u8(px, r_mask);
+                        d[1] = extract_masked_u8(px, g_mask);
+                        d[2] = extract_masked_u8(px, b_mask);
+                        let a = if a_mask != 0 {
+                            extract_masked_u8(px, a_mask)
+                        } else {
+                            255
+                        };
+                        if a != 0 {
+                            any_nonzero_alpha = true;
+                        }
+                        d[3] = a;
+                    }
+                }
+            }
+            if !any_nonzero_alpha {
+                for px in out.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+        24 => {
+            let stride = ((width.checked_mul(3)? + 3) / 4) * 4;
+            let needed = stride.checked_mul(height)?;
+            if pixels.len() < needed {
+                return None;
+            }
+            for dst_y in 0..height {
+                let src_y = if top_down { dst_y } else { height - 1 - dst_y };
+                let src_row = &pixels[src_y * stride..(src_y + 1) * stride];
+                let dst_row = &mut out[dst_y * width * 4..(dst_y + 1) * width * 4];
+                for x in 0..width {
+                    let s = &src_row[x * 3..x * 3 + 3];
+                    let d = &mut dst_row[x * 4..x * 4 + 4];
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    Some((width, height, out))
 }
 
 fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
@@ -540,29 +725,11 @@ impl ClipboardDeduper {
         }
     }
 
-    fn seed_local_bytes(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES {
-            self.last_seen_hash = Some(sha256_slice(bytes));
-        }
-    }
-
     fn should_emit_local(&mut self, text: &str) -> Option<[u8; 32]> {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
             return None;
         }
         let hash = sha256_bytes(text);
-        if self.last_seen_hash == Some(hash) || self.last_remote_hash == Some(hash) {
-            return None;
-        }
-        self.last_seen_hash = Some(hash);
-        Some(hash)
-    }
-
-    fn should_emit_local_bytes(&mut self, bytes: &[u8]) -> Option<[u8; 32]> {
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let hash = sha256_slice(bytes);
         if self.last_seen_hash == Some(hash) || self.last_remote_hash == Some(hash) {
             return None;
         }
@@ -577,6 +744,67 @@ impl ClipboardDeduper {
         }
         self.last_seen_hash = Some(hash);
         self.last_remote_hash = Some(hash);
+        true
+    }
+}
+
+#[derive(Default)]
+struct ImageDeduper {
+    last_seen_png: Option<[u8; 32]>,
+    last_seen_rgba: Option<[u8; 32]>,
+    last_remote_png: Option<[u8; 32]>,
+    last_remote_rgba: Option<[u8; 32]>,
+}
+
+impl ImageDeduper {
+    fn seed_local_png(&mut self, png_hash: [u8; 32]) {
+        self.last_seen_png = Some(png_hash);
+    }
+
+    fn seed_local_rgba(&mut self, rgba_hash: [u8; 32]) {
+        self.last_seen_rgba = Some(rgba_hash);
+    }
+
+    fn should_emit_png(&mut self, png_hash: [u8; 32], rgba_hash: Option<[u8; 32]>) -> bool {
+        if self.last_seen_png == Some(png_hash) || self.last_remote_png == Some(png_hash) {
+            return false;
+        }
+        if let Some(rh) = rgba_hash {
+            if self.last_seen_rgba == Some(rh) || self.last_remote_rgba == Some(rh) {
+                return false;
+            }
+        }
+        self.last_seen_png = Some(png_hash);
+        self.last_seen_rgba = rgba_hash;
+        true
+    }
+
+    fn should_emit_rgba(&mut self, rgba_hash: [u8; 32]) -> bool {
+        if self.last_seen_rgba == Some(rgba_hash) || self.last_remote_rgba == Some(rgba_hash) {
+            return false;
+        }
+        self.last_seen_rgba = Some(rgba_hash);
+        true
+    }
+
+    fn record_emitted_png(&mut self, png_hash: [u8; 32], rgba_hash: [u8; 32]) {
+        self.last_seen_png = Some(png_hash);
+        self.last_seen_rgba = Some(rgba_hash);
+    }
+
+    fn accept_remote(&mut self, png_hash: [u8; 32], rgba_hash: [u8; 32]) -> bool {
+        if self.last_seen_png == Some(png_hash)
+            || self.last_remote_png == Some(png_hash)
+            || self.last_seen_rgba == Some(rgba_hash)
+        {
+            self.last_remote_png = Some(png_hash);
+            self.last_remote_rgba = Some(rgba_hash);
+            return false;
+        }
+        self.last_seen_png = Some(png_hash);
+        self.last_seen_rgba = Some(rgba_hash);
+        self.last_remote_png = Some(png_hash);
+        self.last_remote_rgba = Some(rgba_hash);
         true
     }
 }
@@ -659,22 +887,142 @@ fn set_clipboard_text_with_retry(clipboard: &mut Clipboard, text: &str) -> bool 
     false
 }
 
-fn get_clipboard_image_with_retry(clipboard: &mut Clipboard) -> Option<(usize, usize, Vec<u8>)> {
-    const RETRIES: usize = 5;
-    for attempt in 0..RETRIES {
-        match clipboard.get_image() {
-            Ok(img) => return Some((img.width, img.height, img.bytes.into_owned())),
-            Err(arboard::Error::ClipboardOccupied) if attempt + 1 < RETRIES => {
+enum ImageReadResult {
+    Png(Vec<u8>),
+    Rgba(usize, usize, Vec<u8>),
+    Empty,
+    Occupied,
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard_raw(format: u32) -> Result<Option<Vec<u8>>, ()> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    unsafe {
+        if IsClipboardFormatAvailable(format).is_err() {
+            return Ok(None);
+        }
+        let mut opened = false;
+        for attempt in 0..8 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt + 1 < 8 {
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(arboard::Error::ContentNotAvailable) => return None,
-            Err(e) => {
-                log::debug!("clipboard image read failed: {e}");
+        }
+        if !opened {
+            return Err(());
+        }
+
+        let result = (|| {
+            let Ok(handle) = GetClipboardData(format) else {
                 return None;
+            };
+            let hglobal = HGLOBAL(handle.0);
+            let size = GlobalSize(hglobal);
+            if size == 0 || size > MAX_IMAGE_BYTES.saturating_mul(8) {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u8;
+            if ptr.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(ptr, size).to_vec();
+            let _ = GlobalUnlock(hglobal);
+            Some(data)
+        })();
+
+        let _ = CloseClipboard();
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+fn read_clipboard_image_platform(clipboard: &mut Clipboard) -> ImageReadResult {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::core::w;
+
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+
+    let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if png_fmt != 0 {
+        match read_windows_clipboard_raw(png_fmt) {
+            Ok(Some(bytes)) if bytes.starts_with(&PNG_MAGIC) => {
+                if bytes.len() <= MAX_IMAGE_BYTES {
+                    return ImageReadResult::Png(bytes);
+                }
+                log::warn!(
+                    "skipping oversized clipboard PNG ({} bytes > {} byte limit)",
+                    bytes.len(),
+                    MAX_IMAGE_BYTES
+                );
+                return ImageReadResult::Empty;
+            }
+            Ok(_) => {}
+            Err(()) => return ImageReadResult::Occupied,
+        }
+    }
+
+    let has_dibv5 = unsafe {
+        windows::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_DIBV5).is_ok()
+    };
+    if has_dibv5 {
+        match get_clipboard_image_with_retry_status(clipboard) {
+            ImageReadResult::Rgba(w, h, rgba) => return ImageReadResult::Rgba(w, h, rgba),
+            ImageReadResult::Occupied => return ImageReadResult::Occupied,
+            ImageReadResult::Png(bytes) => return ImageReadResult::Png(bytes),
+            ImageReadResult::Empty => {}
+        }
+    }
+
+    match read_windows_clipboard_raw(CF_DIB) {
+        Ok(Some(dib)) => match decode_dib_to_rgba(&dib) {
+            Some((w, h, rgba)) => ImageReadResult::Rgba(w, h, rgba),
+            None => {
+                log::warn!(
+                    "failed to decode Windows CF_DIB clipboard image ({} bytes)",
+                    dib.len()
+                );
+                ImageReadResult::Empty
+            }
+        },
+        Ok(None) => ImageReadResult::Empty,
+        Err(()) => ImageReadResult::Occupied,
+    }
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_image_platform(clipboard: &mut Clipboard) -> ImageReadResult {
+    get_clipboard_image_with_retry_status(clipboard)
+}
+
+fn get_clipboard_image_with_retry_status(clipboard: &mut Clipboard) -> ImageReadResult {
+    const RETRIES: usize = 8;
+    for attempt in 0..RETRIES {
+        match clipboard.get_image() {
+            Ok(img) => return ImageReadResult::Rgba(img.width, img.height, img.bytes.into_owned()),
+            Err(arboard::Error::ClipboardOccupied) => {
+                if attempt + 1 < RETRIES {
+                    thread::sleep(Duration::from_millis(25));
+                } else {
+                    return ImageReadResult::Occupied;
+                }
+            }
+            Err(arboard::Error::ContentNotAvailable) => return ImageReadResult::Empty,
+            Err(e) => {
+                log::warn!("clipboard image read failed: {e}");
+                return ImageReadResult::Empty;
             }
         }
     }
-    None
+    ImageReadResult::Occupied
 }
 
 fn set_clipboard_image_with_retry(
@@ -719,12 +1067,19 @@ fn run_clipboard_worker(
     };
 
     let mut text_deduper = ClipboardDeduper::default();
-    let mut img_deduper = ClipboardDeduper::default();
-    if let Some(initial) = get_clipboard_text_with_retry(&mut clipboard) {
+    let mut img_deduper = ImageDeduper::default();
+    if let Some(initial) = get_clipboard_text_with_retry(&mut clipboard).filter(|t| !t.is_empty()) {
         text_deduper.seed_local(&initial);
-    } else if let Some((w, h, rgba)) = get_clipboard_image_with_retry(&mut clipboard) {
-        img_deduper.seed_local_bytes(&rgba);
-        let _ = (w, h);
+    } else {
+        match read_clipboard_image_platform(&mut clipboard) {
+            ImageReadResult::Png(bytes) => {
+                img_deduper.seed_local_png(sha256_slice(&bytes));
+            }
+            ImageReadResult::Rgba(_, _, rgba) => {
+                img_deduper.seed_local_rgba(sha256_slice(&rgba));
+            }
+            ImageReadResult::Empty | ImageReadResult::Occupied => {}
+        }
     }
 
     #[cfg(windows)]
@@ -763,21 +1118,25 @@ fn run_clipboard_worker(
                 }
                 if let Some((w, h, rgba)) = decode_png_to_rgba(&png) {
                     let rgba_hash = sha256_slice(&rgba);
-                    let _ = img_deduper.accept_remote(rgba_hash);
-                    if img_deduper.accept_remote(hash)
+                    if img_deduper.accept_remote(hash, rgba_hash)
                         && set_clipboard_image_with_retry(&mut clipboard, w, h, &rgba)
                     {
                         #[cfg(windows)]
                         {
                             last_seq = clipboard_seq_number();
                         }
-                        log::debug!(
+                        log::info!(
                             "applied remote clipboard image ({}x{}, {} bytes PNG)",
                             w,
                             h,
                             png.len()
                         );
                     }
+                } else {
+                    log::warn!(
+                        "failed to decode incoming clipboard PNG image ({} bytes)",
+                        png.len()
+                    );
                 }
             }
             WorkerCmd::SyncNow => {
@@ -808,20 +1167,18 @@ fn run_clipboard_worker(
         }
 
         #[cfg(windows)]
-        let should_read = {
+        let (should_read, current_seq) = {
             let seq = clipboard_seq_number();
-            if seq != last_seq || force_poll {
-                last_seq = seq;
-                true
-            } else {
-                false
-            }
+            (seq != last_seq || force_poll, seq)
         };
         #[cfg(not(windows))]
         let should_read = true;
 
         if should_read {
-            if let Some(text) = get_clipboard_text_with_retry(&mut clipboard) {
+            let mut keep_seq_for_retry = false;
+            if let Some(text) =
+                get_clipboard_text_with_retry(&mut clipboard).filter(|t| !t.is_empty())
+            {
                 if let Some(hash) = text_deduper.should_emit_local(&text) {
                     if update_tx
                         .send(ClipboardUpdate::Text { hash, text })
@@ -831,21 +1188,56 @@ fn run_clipboard_worker(
                     }
                 }
             } else if images_enabled.load(Ordering::Relaxed) {
-                if let Some((w, h, rgba)) = get_clipboard_image_with_retry(&mut clipboard) {
-                    if img_deduper.should_emit_local_bytes(&rgba).is_some() {
-                        if let Some(png) = encode_rgba_to_png(w, h, &rgba) {
-                            let hash = sha256_slice(&png);
-                            let _ = img_deduper.accept_remote(hash);
+                match read_clipboard_image_platform(&mut clipboard) {
+                    ImageReadResult::Png(png) => {
+                        let png_hash = sha256_slice(&png);
+                        if img_deduper.should_emit_png(png_hash, None) {
+                            log::info!("captured local clipboard PNG image ({} bytes)", png.len());
                             if update_tx
-                                .send(ClipboardUpdate::Image { hash, png })
+                                .send(ClipboardUpdate::Image {
+                                    hash: png_hash,
+                                    png,
+                                })
                                 .is_err()
                             {
                                 break;
                             }
                         }
                     }
+                    ImageReadResult::Rgba(w, h, rgba) => {
+                        let rgba_hash = sha256_slice(&rgba);
+                        if img_deduper.should_emit_rgba(rgba_hash) {
+                            if let Some(png) = encode_rgba_to_png(w, h, &rgba) {
+                                let png_hash = sha256_slice(&png);
+                                img_deduper.record_emitted_png(png_hash, rgba_hash);
+                                log::info!(
+                                    "captured local clipboard image ({w}x{h}, {} bytes PNG)",
+                                    png.len()
+                                );
+                                if update_tx
+                                    .send(ClipboardUpdate::Image {
+                                        hash: png_hash,
+                                        png,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ImageReadResult::Occupied => {
+                        keep_seq_for_retry = true;
+                    }
+                    ImageReadResult::Empty => {}
                 }
             }
+            #[cfg(windows)]
+            if !keep_seq_for_retry {
+                last_seq = current_seq;
+            }
+            #[cfg(not(windows))]
+            let _ = keep_seq_for_retry;
         }
     }
 }
@@ -2418,6 +2810,64 @@ mod tests {
         let local_hash = d.should_emit_local("local copy");
         assert!(local_hash.is_some());
         assert_eq!(d.should_emit_local("local copy"), None);
+    }
+
+    #[test]
+    fn image_deduper_tracks_png_and_rgba_without_echo() {
+        let mut d = ImageDeduper::default();
+        let png1 = sha256_slice(b"png-1");
+        let rgba1 = sha256_slice(b"rgba-1");
+        let png2 = sha256_slice(b"png-2");
+        let rgba2 = sha256_slice(b"rgba-2");
+
+        // Remote image accepted once, duplicate ignored
+        assert!(d.accept_remote(png1, rgba1));
+        assert!(!d.accept_remote(png1, rgba1));
+        // Polling back the applied image (whether as PNG or RGBA) must not echo
+        assert!(!d.should_emit_png(png1, None));
+        assert!(!d.should_emit_rgba(rgba1));
+
+        // New local image emits once
+        assert!(d.should_emit_rgba(rgba2));
+        d.record_emitted_png(png2, rgba2);
+        assert!(!d.should_emit_rgba(rgba2));
+        assert!(!d.should_emit_png(png2, None));
+        assert!(!d.accept_remote(png2, rgba2));
+    }
+
+    #[test]
+    fn decode_dib_24bit_bottom_up_and_32bit_zero_alpha() {
+        // 2x2 24-bit BI_RGB bottom-up DIB (stride = ((2*3+3)/4)*4 = 8 bytes)
+        let mut dib24 = vec![0u8; 40 + 16];
+        dib24[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        dib24[4..8].copy_from_slice(&2i32.to_le_bytes()); // biWidth
+        dib24[8..12].copy_from_slice(&2i32.to_le_bytes()); // biHeight (bottom-up)
+        dib24[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib24[14..16].copy_from_slice(&24u16.to_le_bytes()); // biBitCount
+        // Row 0 (bottom): Blue (255,0,0 BGR), Green (0,255,0 BGR)
+        dib24[40..46].copy_from_slice(&[255, 0, 0, 0, 255, 0]);
+        // Row 1 (top): Red (0,0,255 BGR), White (255,255,255 BGR)
+        dib24[48..54].copy_from_slice(&[0, 0, 255, 255, 255, 255]);
+        let (w, h, rgba) = decode_dib_to_rgba(&dib24).expect("decode 24-bit dib");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba,
+            vec![
+                255, 0, 0, 255, 255, 255, 255, 255, // top row
+                0, 0, 255, 255, 0, 255, 0, 255, // bottom row
+            ]
+        );
+
+        // 1x1 32-bit BI_RGB top-down DIB with zero alpha -> normalized to 255
+        let mut dib32 = vec![0u8; 40 + 4];
+        dib32[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib32[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib32[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib32[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib32[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib32[40..44].copy_from_slice(&[10, 20, 30, 0]); // BGR0
+        let (w, h, rgba) = decode_dib_to_rgba(&dib32).expect("decode 32-bit dib");
+        assert_eq!((w, h, rgba), (1, 1, vec![30, 20, 10, 255]));
     }
 
     #[test]

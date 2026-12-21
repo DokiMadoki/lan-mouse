@@ -8,6 +8,7 @@ use std::{sync::mpsc, thread};
 pub use app::GuiOptions;
 use app::LanMouseApp;
 pub use log_buffer::LogBuffer;
+pub use tray::signal_existing_instance;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -70,8 +71,9 @@ pub(crate) fn apply_windows_chrome(bg: egui::Color32) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
-        LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+        EnumThreadWindows, GetSystemMetrics, GetWindowTextW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW,
+        WM_SETICON,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -82,6 +84,15 @@ pub(crate) fn apply_windows_chrome(bg: egui::Color32) {
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut title_buf = [0u16; 64];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        if title_len > 0 {
+            let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+            if title == "Lan Mouse" {
+                crate::tray::set_main_hwnd(hwnd.0 as isize);
+            }
+        }
+
         let payload = &*(lparam.0 as *const ChromePayload);
         if payload.big_icon != 0 {
             let _ = SendMessageW(

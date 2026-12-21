@@ -201,7 +201,8 @@ pub struct LanMouseApp {
 
     // Lifecycle
     quitting: bool,
-    initial_hide_done: bool,
+    startup_frames: u8,
+    pending_focus: bool,
     chrome_applied: bool,
 }
 
@@ -276,7 +277,8 @@ impl LanMouseApp {
             log_search: String::new(),
             log_autoscroll: true,
             quitting: false,
-            initial_hide_done: false,
+            startup_frames: 0,
+            pending_focus: false,
             chrome_applied: false,
         }
     }
@@ -505,9 +507,10 @@ impl LanMouseApp {
         while let Ok(action) = self.tray_rx.try_recv() {
             match action {
                 TrayAction::Open => {
+                    self.startup_frames = 2;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.pending_focus = true;
                 }
                 TrayAction::ToggleScreenLock => self.toggle_screen_lock(),
                 TrayAction::Quit => {
@@ -2103,10 +2106,20 @@ impl eframe::App for LanMouseApp {
             crate::apply_windows_chrome(self.palette.bg_void);
         }
 
-        // Hide immediately on first frame if launched with --minimized
-        if self.start_minimized && !self.initial_hide_done {
-            self.initial_hide_done = true;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if self.pending_focus {
+            self.pending_focus = false;
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+
+        // Hide after eframe's first-frame post_rendering() unconditionally shows the window.
+        if self.start_minimized && self.startup_frames < 2 {
+            if self.startup_frames == 0 {
+                self.startup_frames = 1;
+                ctx.request_repaint();
+            } else {
+                self.startup_frames = 2;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
         }
 
         // Intercept close -> minimize to tray if enabled
